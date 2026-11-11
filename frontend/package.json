@@ -8,11 +8,11 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "dev": "vite",
+    "dev": "../scripts/dev-only.sh vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/pongdang.tsbuildinfo",
     "lint": "eslint . --max-warnings=0",
-    "preview": "vite preview",
+    "preview": "../scripts/dev-only.sh vite preview",
     "test:browser": "playwright test",
     "test:browser:smoke": "playwright test --grep @smoke"
   },

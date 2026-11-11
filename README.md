@@ -182,3 +182,7 @@ python3 ops/verify_local.py backend/app/main.py --test backend/tests/test_health
 카메라별 대표 사진도 최초 한 번 전용 파일 저장소에 보관해 계속 표시하며, 실패하면 기본
 이미지를 사용합니다. 목록은 명시적인 수동 갱신 때만 다시 받고 저장 사진은 교체하지 않습니다.
 [설정과 조회 범위](docs/webcams.md)를 참조하세요.
+
+## Development branch
+
+Use the actual `dev` checkout for local work. Fetch latest `origin/main` before changes, integrate the baseline into dev, and validate there. `npm run dev` and `npm run preview` check the actual branch. For the backend use `../scripts/dev-only.sh uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000` from `backend/`. CI builds both main and dev; only main is eligible for the existing production watcher. Production remains in static archive mode until separately authorized to resume.

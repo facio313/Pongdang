@@ -106,6 +106,7 @@ class ScopeTests(unittest.TestCase):
     def test_scope_uses_last_success_not_previous_failed_push(self):
         verified = "a" * 40
         with (
+            patch.dict(os.environ, {"GITHUB_REF_NAME": "dev"}),
             patch.object(
                 ci_scope.subprocess,
                 "check_output",
@@ -118,6 +119,7 @@ class ScopeTests(unittest.TestCase):
         ):
             paths = ci_scope.changed_paths("push", {"before": "b" * 40}, "owner/repo")
         self.assertIn("status=success", read.call_args_list[0].args[0][-1])
+        self.assertIn("branch=dev&", read.call_args_list[0].args[0][-1])
         self.assertIn(verified, read.call_args_list[1].args[0])
         self.assertTrue(all(ci_scope.classify(paths).values()))
 
@@ -177,16 +179,20 @@ class ScopeTests(unittest.TestCase):
             self.assertIn("backend_shards=[1]\n", output.read_text())
             self.assertIn("tests/test_weather.py", output.read_text())
 
-    def test_dev_is_rejected_even_for_manual_dispatch(self):
+    def test_dev_requests_full_validation_for_manual_dispatch(self):
         for ref, head_ref in [("refs/heads/dev", ""), ("refs/pull/1/merge", "dev")]:
-            with (
-                self.subTest(ref=ref),
-                patch.dict(
-                    os.environ, {"GITHUB_REF": ref, "GITHUB_HEAD_REF": head_ref}
-                ),
-            ):
-                with self.assertRaisesRegex(SystemExit, "dev is excluded"):
+            with tempfile.TemporaryDirectory() as directory:
+                event = Path(directory) / "event.json"
+                output = Path(directory) / "output"
+                event.write_text("{}")
+                with patch.dict(os.environ, {
+                    "GITHUB_REF": ref, "GITHUB_HEAD_REF": head_ref,
+                    "GITHUB_EVENT_NAME": "workflow_dispatch",
+                    "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output),
+                    "GITHUB_REPOSITORY": "owner/repo",
+                }):
                     ci_scope.main()
+                self.assertEqual(output.read_text().count("=true"), 4)
 
 
 if __name__ == "__main__":

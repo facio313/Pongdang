@@ -97,7 +97,7 @@ def changed_paths(event_name, event, repository):
                 "api",
                 (
                     f"repos/{repository}/actions/workflows/ci.yml/runs"
-                    "?branch=main&event=push&status=success&per_page=1"
+                    f"?branch={os.environ.get('GITHUB_REF_NAME', 'main')}&event=push&status=success&per_page=1"
                 ),
             ],
             text=True,
@@ -119,11 +119,6 @@ def changed_paths(event_name, event, repository):
 
 
 def main():
-    if (
-        os.environ.get("GITHUB_REF") == "refs/heads/dev"
-        or os.environ.get("GITHUB_HEAD_REF") == "dev"
-    ):
-        raise SystemExit("dev is excluded from CI and deployment")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     try:
         paths = changed_paths(

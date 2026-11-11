@@ -100,3 +100,7 @@ wrapper는 `/usr/local/libexec/`에 root:root 0755, service와 timer는
 job·배포 SHA·컨테이너 health·readiness를 확인한다. 전환 성공 전에는 기존 SSH 자격을
 회수하지 않으며, 성공 후 별도 승인된 운영 단계에서만 GitHub deploy secret과 전용
 authorized key를 회수한다.
+
+## Main/dev policy (2026-11-12)
+
+Both `main` and `dev` are CI targets. The previous dev exclusion is retired. Local execution uses the actual dev checkout, checked by `scripts/dev-only.sh`; CI also validates the canonical main/sso and dev/local branch contract. The host CI/deploy watchers remain main-only and archive mode remains unchanged. Developer runs use the existing changed-file verification commands and disposable test database rules above.

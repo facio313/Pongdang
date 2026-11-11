@@ -49,13 +49,8 @@
   Old demo/collector URL selections normalize to the real collection view.
 - Frontend: React + Vite + TypeScript, Node.js 24. Backend: Python 3.14 + FastAPI.
   Commit dependency lockfiles with dependency changes.
-- Do not commit, merge into, push, synchronize, or deploy `dev`. Preserve its
-  existing refs without updating or deleting them. Authorized task branches
-  integrate directly into `main`, which the host deploys only after both production
-  image jobs succeed. Never use dev CI as a prerequisite or duplicate main CI.
-  The server timer template dispatches missing CI only for latest main commits;
-  a separate host timer verifies the completed build and requests the local gate.
-  Their installed host copies must be updated separately.
+- Only `main` (production) and `dev` (development) are active branches. All agents implement and run local apps on the actual `dev` checkout. Fetch the latest `origin/main` before changing code and integrate it into `dev` without overwriting local work. CI validates both branches; production publishing/deployment remains restricted to reviewed `main` history. Tool/feature branches are retired. Preserve their unique commits and dirty/untracked/ignored files before cleanup; archived worktrees must not run local services. Never force-push or discard uncommitted work.
+  The server timer dispatches missing CI only for latest main commits; the deployment watcher also remains main-only. Installed host copies are updated separately.
 - Never commit secrets or `.env` files. Keep production DB/API ports private.
   The old db.bonifacio.work:15432 gateway still belongs to the legacy DB and is
   not managed by Pongdang. Changing that gateway requires a separate decision.
@@ -69,7 +64,7 @@
   files. Check affected UI only. Do not default to full local build/backend/browser/
   Docker suites or rerun passing checks without a relevant change or failure.
   Database tests must use an explicitly disposable `pongdang_test`, never production.
-  GitHub Actions only builds the backend and frontend production Docker images in
+  GitHub Actions validates the main/dev execution contract and builds the backend and frontend Docker images in
   parallel; it does not run lint, unit, backend, browser, database or Compose runtime
   checks and it never opens an inbound deployment connection. Pull requests build
   without deploying. For main, the host watcher requires the latest exact SHA's newest
