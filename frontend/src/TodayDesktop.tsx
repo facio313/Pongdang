@@ -139,9 +139,9 @@ function TodayHero({
             ) : (
               // 조회 실패를 「할 게 없다」로 바꾸지 않습니다.
               <>
-                {missingChoiceHeadline(recommendationError, true)[0]}
+                {missingChoiceHeadline(recommendationError, true, recommendation)[0]}
                 <br />
-                {missingChoiceHeadline(recommendationError, true)[1]}
+                {missingChoiceHeadline(recommendationError, true, recommendation)[1]}
               </>
             )}
           </h1>

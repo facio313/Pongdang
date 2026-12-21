@@ -175,6 +175,9 @@ export const commonMessages: Record<string, MessageTranslations> = {
   // 「부분 점수 · 근거 4/4 (100%)」 · 「갱신 자료 부족 · 이전 값 유지」 자리를
   // 대신하는 문구들입니다(productData 주석).
   "마지막 업데이트 {at}": ["Updated {at}", "更新于 {at}", "最終更新 {at}"],
+  "새 자료로 점수를": ["Updating scores", "正在用新数据", "最新データで"],
+  "계산하고 있습니다": ["with new data", "计算评分", "スコアを計算しています"],
+  "계산하고 있어요": ["with new data", "计算评分", "スコアを計算しています"],
   "갱신 중": ["Refreshing", "正在更新", "更新中"],
   "새 자료가 아직 없어 이전 값입니다": ["No newer reading yet; showing the previous value", "暂无更新数据，显示先前数值", "新しい観測がないため以前の値です"],
   "새 자료가 아직 없어 이전 값을 보여 줍니다.": ["No newer reading yet; showing the previous value.", "暂无更新数据，显示先前数值。", "新しい観測がないため以前の値を表示します。"],

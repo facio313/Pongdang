@@ -213,6 +213,10 @@ def store_batch(settings: Settings, batch: SourceBatch, *, connection=None) -> i
                         or (value.numeric_value is None and value.text_value is None),
                     ],
                 )
+        # Only a place's own catalogue fields are local to its score. Station,
+        # mapping and restriction writes must retain their wider invalidation.
+        if batch.places:
+            c.execute("SET LOCAL pongdang.catalog_update = 'on'")
         for place in batch.places:
             old = c.execute(
                 "SELECT id,spot_id FROM pongdang_data.collection_place "
@@ -301,6 +305,8 @@ def store_batch(settings: Settings, batch: SourceBatch, *, connection=None) -> i
                     ],
                 )
                 inserted += 1
+        if batch.places:
+            c.execute("SET LOCAL pongdang.catalog_update = 'off'")
         if batch.place_details:
             from app.place_details.storage import persist_details
 

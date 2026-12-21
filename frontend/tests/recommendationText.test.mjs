@@ -8,6 +8,7 @@ import {
   alternativeGroups,
   alternativeText,
   choiceReason,
+  missingChoiceHeadline,
   recommendationLookupWarning,
   rejectionReason,
   spotConditionDisplay,
@@ -334,4 +335,13 @@ test('year-round beach access is separate from swimming operation and never affe
   assert.match(line.text, /상시 개방.*해변 방문 안내.*수영 운영 기간과는 별도/);
   assert.match(line.text, /추천 계산에 포함하지 않습니다/);
   assert.doesNotMatch(line.text, /물에 들어갈 수|수영할 수/);
+});
+
+test('a pending publication is distinct from a missing target and a failed request', () => {
+  const pending = { conditions: [{ reason_codes: ['condition_projection_pending'] }] };
+  assert.match(missingChoiceHeadline(undefined, false, pending).join(' '), /계산하고 있어요/);
+  assert.match(missingChoiceHeadline(undefined, true, pending).join(' '), /계산하고 있습니다/);
+  assert.match(missingChoiceHeadline('error', true, pending).join(' '), /불러오지 못했습니다/);
+  const missing = { conditions: [{ reason_codes: ['condition_projection_unavailable_for_target'] }] };
+  assert.match(missingChoiceHeadline(undefined, false, missing).join(' '), /활동이 없어요/);
 });

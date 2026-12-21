@@ -142,9 +142,9 @@ function HomeHero({
             ) : (
               // 조회 실패를 「할 게 없다」로 바꾸지 않습니다.
               <>
-                {missingChoiceHeadline(recommendationError, true)[0]}
+                {missingChoiceHeadline(recommendationError, true, recommendation)[0]}
                 <br />
-                {missingChoiceHeadline(recommendationError, true)[1]}
+                {missingChoiceHeadline(recommendationError, true, recommendation)[1]}
               </>
             )}
           </h1>
@@ -507,7 +507,7 @@ export function HomeDesktop() {
                   ? best.data?.condition_score?.score_basis === "onsen_alternative"
               ? t("오늘의 야외 조건에서는 온천으로 이동하는 대안을 권합니다")
               : t("오늘 이 장소에서는 {activity} 가장 잘 맞습니다", { activity: withJosa(t(activities[best.activity]), "이/가") })
-                  : missingChoiceHeadline(recommendation.error, true).join(" ")}
+                  : missingChoiceHeadline(recommendation.error, true, recommendation.data).join(" ")}
               </div>
               {/* 근거는 서버가 고른 이유를 먼저 씁니다. 그 이유가 없으면
                   점수를 깎은 항목으로 물러섭니다 -- 둘 다 없으면 이 칩이 근거

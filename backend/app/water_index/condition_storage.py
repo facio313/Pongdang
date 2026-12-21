@@ -233,7 +233,9 @@ def projection_urgent(connection):
     """Bypass the durable schedule only when no safe result can be served."""
     row = connection.execute(
         "SELECT latest.source_revision IS NULL OR "
-        "r.invalidated_revision>latest.source_revision AS urgent FROM "
+        "r.invalidated_revision>latest.source_revision OR EXISTS ("
+        "SELECT 1 FROM pongdang_data.condition_place_revocation p "
+        "WHERE p.revision>latest.source_revision) AS urgent FROM "
         "pongdang_data.condition_source_revision r LEFT JOIN LATERAL ("
         "SELECT g.source_revision FROM pongdang_data.condition_generation g "
         "WHERE g.result_published AND g.model_version=%s "
@@ -788,6 +790,22 @@ def publish_conditions(settings, *, records, computed_at, source_revision):
             retained = list(retention.records(batch))
             _copy_result_batch(c, retained, generation[0])
             count += len(retained)
+        # Close corrected places before reuse comparison. Keep history up to
+        # the first correction, even if a second edit arrived before publication.
+        c.execute(
+            "UPDATE pongdang_data.condition_result r SET target_end=p.invalidated_at "
+            "FROM pongdang_data.condition_place_revocation p, "
+            "pongdang_data.condition_generation g WHERE r.spot_id=p.spot_id "
+            "AND g.id=r.generation_id AND g.source_revision<p.revision "
+            "AND r.target_start<p.invalidated_at AND r.target_end>p.invalidated_at"
+        )
+        c.execute(
+            "DELETE FROM pongdang_data.condition_result r "
+            "USING pongdang_data.condition_place_revocation p, "
+            "pongdang_data.condition_generation g WHERE r.spot_id=p.spot_id "
+            "AND g.id=r.generation_id AND g.source_revision<p.revision "
+            "AND r.target_start>=p.invalidated_at"
+        )
         reused = _merge_result_stage(c, computed_at)
         _prune_result_history(c)
         c.execute(
@@ -843,6 +861,21 @@ def _unavailable(q, at, as_of, row):
     )
 
 
+# A catalogue correction applies only to the requested place. Shared source
+# revocations still apply to every place, including during a local correction.
+_PLACE_REVISION = (
+    "CROSS JOIN revision shared "
+    "LEFT JOIN pongdang_data.condition_place_revocation local_change "
+    "ON local_change.spot_id=q.spot_id "
+    "CROSS JOIN LATERAL (SELECT shared.revision,"
+    "greatest(shared.invalidated_revision,local_change.revision) "
+    "AS invalidated_revision,"
+    "shared.invalidated_revision AS shared_revision, shared.invalidated_at,"
+    "local_change.revision AS place_revision,"
+    "local_change.invalidated_at AS place_invalidated_at) r "
+)
+
+
 async def read_condition_set(reader, queries, *, now=None, connection=None):
     """One SELECT for bounded places/activities/targets in one consistent set.
 
@@ -885,8 +918,7 @@ async def read_condition_set(reader, queries, *, now=None, connection=None):
                 "latest.source_revision AS published_source_revision,"
                 "g.id AS projection_generation_id,g.source_revision,"
                 "g.computed_at,s.* "
-                "FROM wanted q "
-                "CROSS JOIN revision r LEFT JOIN latest ON true "
+                "FROM wanted q " + _PLACE_REVISION + "LEFT JOIN latest ON true "
                 "LEFT JOIN pongdang_data.spots_waterspot p "
                 "ON p.id=q.spot_id LEFT JOIN LATERAL (SELECT cr.* FROM "
                 "pongdang_data.condition_result cr JOIN "
@@ -897,8 +929,10 @@ async def read_condition_set(reader, queries, *, now=None, connection=None):
                 "AND (cr.target_end>q.at OR "
                 "(q.mode='observation' AND q.at>=%s "
                 "AND origin.source_revision>=r.invalidated_revision)) "
-                "AND ((q.at<%s AND (origin.source_revision>=r.invalidated_revision "
-                "OR q.at<r.invalidated_at)) OR "
+                "AND ((q.at<%s AND (origin.source_revision>=r.shared_revision "
+                "OR q.at<r.invalidated_at) AND (r.place_revision IS NULL "
+                "OR origin.source_revision>=r.place_revision "
+                "OR q.at<r.place_invalidated_at)) OR "
                 "(q.at>=%s AND latest.source_revision>=r.invalidated_revision)) "
                 "AND origin.model_version=%s AND origin.computed_at<=q.as_of "
                 "AND (q.at<%s OR latest.computed_at<=q.as_of) "
@@ -1000,8 +1034,9 @@ async def read_condition_summaries(reader, queries, *, now=None, connection=None
                 "latest.source_revision AS published_source_revision,"
                 "s.generation_id,g.source_revision,s.place_name,s.support_status,"
                 "s.safety_status,s.condition_score,s.water_temperature,"
-                "s.expires_at,s.retained FROM wanted q CROSS JOIN revision r "
-                "LEFT JOIN latest ON true "
+                "s.expires_at,s.retained FROM wanted q "
+                + _PLACE_REVISION
+                + "LEFT JOIN latest ON true "
                 "LEFT JOIN pongdang_data.spots_waterspot p ON p.id=q.spot_id "
                 "LEFT JOIN LATERAL (SELECT cr.generation_id,"
                 "cr.place_name,"
@@ -1018,8 +1053,10 @@ async def read_condition_summaries(reader, queries, *, now=None, connection=None
                 "AND (cr.target_end>q.at OR "
                 "(q.mode='observation' AND q.at>=%s "
                 "AND origin.source_revision>=r.invalidated_revision)) "
-                "AND ((q.at<%s AND (origin.source_revision>=r.invalidated_revision "
-                "OR q.at<r.invalidated_at)) OR "
+                "AND ((q.at<%s AND (origin.source_revision>=r.shared_revision "
+                "OR q.at<r.invalidated_at) AND (r.place_revision IS NULL "
+                "OR origin.source_revision>=r.place_revision "
+                "OR q.at<r.place_invalidated_at)) OR "
                 "(q.at>=%s AND latest.source_revision>=r.invalidated_revision)) "
                 "AND origin.model_version=%s AND origin.computed_at<=q.as_of "
                 "AND (q.at<%s OR latest.computed_at<=q.as_of) "

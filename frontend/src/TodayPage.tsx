@@ -154,9 +154,9 @@ function Hero({
             ) : (
               // 조회 실패를 「할 게 없다」로 바꾸지 않습니다.
               <>
-                {missingChoiceHeadline(recommendationError)[0]}
+                {missingChoiceHeadline(recommendationError, false, recommendation)[0]}
                 <br />
-                {missingChoiceHeadline(recommendationError)[1]}
+                {missingChoiceHeadline(recommendationError, false, recommendation)[1]}
               </>
             )}
           </h1>

@@ -8,6 +8,7 @@ from psycopg import errors, sql
 from test_condition_score_integration import database as database
 from test_condition_score_integration import source, station
 
+from app.ingestion.models import Place, SourceBatch
 from app.ingestion.storage import store_batch
 from app.main import create_app
 from app.schema import VERSION, connect, initialize, migrate_condition_continuity
@@ -361,3 +362,80 @@ def test_migration_lock_wait_is_bounded_and_leaves_schema_intact(database, monke
         assert reader.execute(
             "SELECT version FROM pongdang_data.schema_version"
         ).fetchone() == (VERSION,)
+
+
+def test_catalogue_edit_only_revokes_changed_place(database):
+    store_batch(database, source())
+    _, unchanged = station(database)
+    place = Place(
+        source_id="catalogue", kind="beach", name="경포", latitude=37.5, longitude=129
+    )
+
+    def collect(lat):
+        store_batch(
+            database,
+            SourceBatch(
+                provider="TOURAPI_KOREAN",
+                fetched_at=datetime.now(UTC),
+                places=[place.model_copy(update={"latitude": lat})],
+            ),
+        )
+
+    collect(37.5)
+    with connect(database) as c:
+        changed = c.execute(
+            "SELECT spot_id FROM pongdang_data.collection_place "
+            "WHERE source_id='catalogue'"
+        ).fetchone()[0]
+    assert produce_conditions(database) > 0
+    with TestClient(create_app(database)) as client:
+        url = "/api/data/water-index/conditions"
+        params = {"activity": "swim", "mode": "observation"}
+
+        def read(spot):
+            return client.get(url, params={**params, "spot_id": spot}).json()
+
+        before = read(unchanged)["condition_score"]["score"]
+        assert before is not None
+        assert read(changed)["projection"]["status"] == "ready"
+        collect(37.6)
+        collect(37.7)
+        with connect(database) as c:
+            assert projection_urgent(c)
+        assert read(unchanged)["condition_score"]["score"] == before
+        assert read(changed)["projection"]["retention_allowed"] is False
+        summary = client.get(
+            url + "/summary", params={**params, "spot_ids": f"{unchanged},{changed}"}
+        ).json()
+        assert summary["rows"][0]["condition_score"]["score"] == before
+        assert summary["rows"][1]["retention_allowed"] is False
+        default = client.get("/api/data/water-index/default-place").json()
+        assert default["refresh_pending"]
+        assert "갱신" in default["message"]
+        assert produce_conditions(database) > 0
+        # Moving more than 10 km away leaves no eligible station. Never
+        # resurrect the previous observation after the new publication.
+        absent = read(changed)
+        assert "condition_projection_unavailable_for_target" in absent["reason_codes"]
+        assert absent["condition_score"]["score"] is None
+        assert read(unchanged)["condition_score"]["score"] == before
+        collect(37.501)
+        assert produce_conditions(database) > 0
+        assert read(changed)["projection"]["status"] == "ready"
+        assert read(unchanged)["condition_score"]["score"] == before
+        with connect(database) as c:
+            assert not projection_urgent(c)
+
+
+def test_v22_catalogue_upgrade_preserves_publication(database):
+    store_batch(database, source())
+    assert produce_conditions(database) > 0
+    with connect(database) as c:
+        revision = projection_revision(c)
+        c.execute("DROP TABLE pongdang_data.condition_place_revocation")
+        c.execute("UPDATE pongdang_data.schema_version SET version=22")
+    assert initialize(database)
+    assert not initialize(database)
+    with connect(database) as c:
+        assert projection_revision(c) == revision
+        assert not projection_urgent(c)

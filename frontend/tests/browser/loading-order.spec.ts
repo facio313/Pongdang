@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { routeRecommendation } from "./recommendation";
+import { conditionsFixture, routeRecommendation } from "./recommendation";
 
 /** 첫 페인트의 순서를 봅니다.
  *
@@ -110,3 +110,23 @@ test("장소 조회가 실패하면 그때는 조회 중에 머물지 않는다"
     page.locator('.hm-hero-sentence [aria-label="오늘의 활동 조회 중"]'),
   ).toHaveCount(0);
 });
+
+for (const width of [390, 1440]) {
+  test(`pending score is shown as updating on home and today at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const condition = conditionsFixture({ activity: "swim", score: 70 });
+    await routeRecommendation(page, null, {
+      conditions: [{
+        ...condition,
+        reason_codes: ["condition_projection_pending"],
+        condition_score: { ...condition.condition_score, status: "unavailable", score: null },
+      }],
+    });
+    for (const hash of ["", "#today"]) {
+      await page.goto(hash);
+      const headline = page.locator(hash ? ".td-hero-title, .td-hero-sentence" : ".hd-hero-title, .hm-hero-sentence");
+      await expect(headline).toContainText("새 자료로 점수를");
+      await expect(headline).toContainText("계산하고");
+    }
+  });
+}

@@ -125,11 +125,13 @@ export function recommendationLookupWarning(rec?: Recommendation) {
 /** 고른 활동이 없을 때 히어로가 할 말. **조회 실패와 「고를 것이 없음」은 다른
  *  사실입니다** -- 서버에 닿지 못한 것을 「오늘은 할 게 없다」로 바꾸면 화면이
  *  없는 판단을 지어내는 셈입니다. */
-export function missingChoiceHeadline(error?: string, polite = false) {
+export function missingChoiceHeadline(error?: string, polite = false, recommendation?: Recommendation) {
   // 모바일은 해요체, 데스크탑은 합쇼체를 씁니다. 말투까지 한 곳에서 갈라
   // 두어야 화면마다 같은 사실이 다른 문장으로 벌어지지 않습니다.
   if (error)
     return [t("오늘의 활동을"), polite ? t("불러오지 못했습니다") : t("불러오지 못했어요")];
+  if (recommendation?.conditions.some(item => item.reason_codes.includes("condition_projection_pending")))
+    return [t("새 자료로 점수를"), polite ? t("계산하고 있습니다") : t("계산하고 있어요")];
   return [t("오늘 점수를 낼 수 있는"), polite ? t("활동이 없습니다") : t("활동이 없어요")];
 }
 

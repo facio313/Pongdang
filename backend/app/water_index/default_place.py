@@ -69,6 +69,14 @@ async def select_default_place(reader):
             ):
                 status = "preferred"
                 break
+    pending = any(
+        not isinstance(evidence, HTTPException)
+        and (
+            evidence.projection.status == "refreshing"
+            or "condition_projection_pending" in evidence.reason_codes
+        )
+        for evidence in conditions
+    )
     messages = {
         "preferred": "기본 장소인 강릉 경포대 해수욕장의 수집 자료를 표시합니다.",
         "no_current_data": (
@@ -83,16 +91,13 @@ async def select_default_place(reader):
         "place": PreviewPlace.model_validate(selected) if selected else None,
         "display_name": PREFERRED_NAME,
         "status": status,
-        "message": messages[status],
-        "candidates_checked": checked,
-        "refresh_pending": any(
-            not isinstance(evidence, HTTPException)
-            and (
-                evidence.projection.status == "refreshing"
-                or "condition_projection_pending" in evidence.reason_codes
-            )
-            for evidence in conditions
+        "message": (
+            "새 데이터를 반영해 점수를 갱신하고 있습니다."
+            if pending and status == "no_current_data"
+            else messages[status]
         ),
+        "candidates_checked": checked,
+        "refresh_pending": pending,
         "rows": places,
     }
 

@@ -72,7 +72,7 @@ def migrate_condition_invalidation(connection, *, function_only=False):
     connection.execute("""
         CREATE OR REPLACE FUNCTION pongdang_data.invalidate_condition_projection()
         RETURNS trigger LANGUAGE plpgsql AS $$
-        DECLARE changed boolean; revoke boolean;
+        DECLARE changed boolean; revoke boolean; next_revision bigint;
         BEGIN
             IF TG_OP='DELETE'
                AND TG_TABLE_NAME IN (
@@ -98,6 +98,23 @@ def migrate_condition_invalidation(connection, *, function_only=False):
                 changed := true;
             END IF;
             IF changed THEN
+                IF TG_OP='UPDATE' AND TG_TABLE_NAME='spots_waterspot'
+                   AND current_setting('pongdang.catalog_update', true)='on' THEN
+                    UPDATE pongdang_data.condition_source_revision
+                    SET revision=revision+1 WHERE id=1
+                    RETURNING revision INTO next_revision;
+                    INSERT INTO pongdang_data.condition_place_revocation AS prior
+                        (spot_id,revision,invalidated_at)
+                    SELECT id,next_revision,statement_timestamp() FROM new_inputs
+                    ON CONFLICT (spot_id) DO UPDATE SET
+                        revision=excluded.revision,
+                        invalidated_at=CASE WHEN EXISTS (
+                            SELECT 1 FROM pongdang_data.condition_generation g
+                            WHERE g.result_published
+                              AND g.source_revision>=prior.revision
+                        ) THEN excluded.invalidated_at ELSE prior.invalidated_at END;
+                    RETURN NULL;
+                END IF;
                 revoke := TG_OP IN ('DELETE', 'TRUNCATE')
                     OR TG_TABLE_NAME IN (
                         'water_index_station_mapping',

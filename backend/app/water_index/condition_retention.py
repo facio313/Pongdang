@@ -225,6 +225,9 @@ class RetainedPublication:
                     "WHERE origin.model_version=%s AND origin.source_revision >= "
                     "(SELECT invalidated_revision FROM "
                     "pongdang_data.condition_source_revision WHERE id=1) "
+                    "AND NOT EXISTS (SELECT 1 FROM "
+                    "pongdang_data.condition_place_revocation p "
+                    "WHERE p.spot_id=s.spot_id AND p.revision>origin.source_revision) "
                     "ORDER BY s.spot_id,s.activity,s.mode,s.target_start",
                     [
                         Jsonb(

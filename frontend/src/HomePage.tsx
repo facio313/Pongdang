@@ -194,9 +194,9 @@ function Hero({
             ) : (
               // 조회 실패를 「할 게 없다」로 바꾸지 않습니다.
               <>
-                {missingChoiceHeadline(recommendationError)[0]}
+                {missingChoiceHeadline(recommendationError, false, recommendation)[0]}
                 <br />
-                {missingChoiceHeadline(recommendationError)[1]}
+                {missingChoiceHeadline(recommendationError, false, recommendation)[1]}
               </>
             )}
           </h1>
@@ -590,7 +590,7 @@ function TasteBanner({
             ? best.data?.condition_score?.score_basis === "onsen_alternative"
               ? t("오늘의 야외 조건에서는 온천으로 이동하는 대안을 권합니다")
               : t("오늘 이 장소에서는 {activity} 가장 잘 맞습니다", { activity: withJosa(t(activities[best.activity]), "이/가") })
-            : missingChoiceHeadline(recommendation.error, true).join(" ")
+            : missingChoiceHeadline(recommendation.error, true, recommendation.data).join(" ")
         }
         // 서버가 고른 이유를 먼저 씁니다. 없으면 점수를 깎은 항목으로
         // 물러서되, 조회 실패는 그 물러서기를 타지 않습니다 -- 닿지 못한 날에
