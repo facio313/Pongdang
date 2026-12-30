@@ -86,6 +86,12 @@ def _keep_query(connection, query, params=()):
 
 
 def _keep_references(connection):
+    # Deduplicate IDs before looking up metrics. Joining the metric table for
+    # every JSON page can repeatedly scan it while all producer locks are held.
+    connection.execute(
+        "CREATE TEMP TABLE source_retention_refs (metric boolean, id bigint, "
+        "PRIMARY KEY(metric,id)) ON COMMIT DROP"
+    )
     for table, column, keys in (
         ("condition_result", "detail", ("spot_id", "activity", "mode", "target_start")),
         (
@@ -104,13 +110,13 @@ def _keep_references(connection):
             # InputDTO also permits a metric reference without a snapshot ID.
             connection.execute(
                 sql.SQL(
-                    "INSERT INTO source_retention_keep SELECT DISTINCT v.id "
+                    "INSERT INTO source_retention_refs SELECT DISTINCT v.metric,v.id "
                     "FROM (SELECT {column} FROM {table} WHERE {predicate}) t "
                     "CROSS JOIN LATERAL jsonb_path_query(t.{column},"
                     "'$.** ? (exists(@.snapshot_id) || exists(@.metric_id))') ref "
-                    "LEFT JOIN pongdang_data.conditions_observationmetric m "
-                    "ON m.id=(ref->>'metric_id')::bigint CROSS JOIN LATERAL "
-                    "(VALUES ((ref->>'snapshot_id')::bigint),(m.snapshot_id)) v(id) "
+                    "CROSS JOIN LATERAL (VALUES "
+                    "(false,(ref->>'snapshot_id')::bigint),"
+                    "(true,(ref->>'metric_id')::bigint)) v(metric,id) "
                     "WHERE v.id IS NOT NULL ON CONFLICT DO NOTHING"
                 ).format(
                     table=sql.Identifier("pongdang_data", table),
@@ -119,6 +125,13 @@ def _keep_references(connection):
                 ),
                 params,
             )
+    connection.execute(
+        "INSERT INTO source_retention_keep "
+        "SELECT id FROM source_retention_refs WHERE NOT metric "
+        "UNION SELECT m.snapshot_id FROM source_retention_refs r "
+        "JOIN pongdang_data.conditions_observationmetric m ON m.id=r.id "
+        "WHERE r.metric AND m.snapshot_id IS NOT NULL ON CONFLICT DO NOTHING"
+    )
     for predicate, params in _pages(connection, "quality_analysis", ("analysis_id",)):
         connection.execute(
             sql.SQL(

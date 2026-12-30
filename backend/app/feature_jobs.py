@@ -16,13 +16,15 @@ def feature_jobs(settings):
     from app.livecams.service import run_checks
     from app.notifications.delivery import run_notifications
     from app.quality.service import run_quality_job
-    from app.water_index.condition_producer import produce_conditions
+    from app.water_index.condition_producer import ForecastCache, produce_conditions
     from app.water_index.condition_storage import prune_condition_results
     from app.water_index.producer import produce_assessment_batch
     from app.water_index.retention import prune_water_index_history
 
-    def projection(function):
-        count = function(settings)
+    forecast_cache = ForecastCache()
+
+    def projection(function, **kwargs):
+        count = function(settings, **kwargs)
         return dict(
             received=count,
             inserted=count,
@@ -96,6 +98,10 @@ def feature_jobs(settings):
         Job("condition_notifications", 60, process=lambda: run_notifications(settings)),
         Job("quality_comparison", 900, process=quality),
         Job(
-            "condition_projection", 600, process=lambda: projection(produce_conditions)
+            "condition_projection",
+            600,
+            process=lambda: projection(
+                produce_conditions, forecast_cache=forecast_cache
+            ),
         ),
     ]

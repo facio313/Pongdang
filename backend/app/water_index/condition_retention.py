@@ -177,8 +177,10 @@ class RetainedPublication:
         self.current = current
         self.observation_key = None
         self.observation = None
+        self.forecast_digests = {}
 
     def records(self, batch):
+        self.forecast_digests.clear()
         old = defaultdict(list)
         if self.previous:
             keys = {}
@@ -249,6 +251,14 @@ class RetainedPublication:
                     ],
                 ).fetchall()
             for row in rows:
+                if row["mode"] == "forecast" and row.get("content_digest"):
+                    key = (
+                        row["spot_id"],
+                        row["activity"],
+                        row["target_start"],
+                        row["target_end"],
+                    )
+                    self.forecast_digests[key] = row["content_digest"]
                 row["payload"] = result_payload(row)
                 if not row["payload"].get("projection"):
                     row["payload"]["projection"] = dict(

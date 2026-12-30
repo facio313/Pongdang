@@ -247,12 +247,19 @@ def projection_urgent(connection):
 
 def _create_result_stage(connection):
     connection.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS condition_result_unchanged "
+        "(spot_id bigint,activity text,target_start timestamptz) ON COMMIT DROP"
+    )
+    connection.execute(
         "CREATE TEMP TABLE condition_result_stage "
         "(LIKE pongdang_data.condition_result) ON COMMIT DROP"
     )
 
 
-def _copy_result_batch(connection, records, generation_id):
+def _copy_result_batch(
+    connection, records, generation_id, *, forecast_digests=None, computed_at=None
+):
+    unchanged = []
     with (
         connection.cursor() as cursor,
         cursor.copy(
@@ -263,6 +270,23 @@ def _copy_result_batch(connection, records, generation_id):
             payload = record["payload"]
             if payload.get("contract_version") != "water-conditions.v1":
                 raise ValueError("A published result requires a condition envelope")
+            digest = content_digest(payload)
+            # Only bypass staging for an entire, identical future interval.
+            # Crossings and gaps must still go through history/split handling.
+            if (
+                forecast_digests
+                and record["mode"] == "forecast"
+                and record["target_start"] >= computed_at
+            ):
+                key = (
+                    record["spot_id"],
+                    record["activity"],
+                    record["target_start"],
+                    record["target_end"],
+                )
+                if forecast_digests.get(key) == digest:
+                    unchanged.append(key[:3])
+                    continue
             water, expires_at = summary_fields(payload)
             copy.write_row(
                 (
@@ -272,7 +296,7 @@ def _copy_result_batch(connection, records, generation_id):
                     record["mode"],
                     record["target_start"],
                     record["target_end"],
-                    content_digest(payload),
+                    digest,
                     payload["place_name"],
                     payload["at"],
                     payload["as_of"],
@@ -286,6 +310,14 @@ def _copy_result_batch(connection, records, generation_id):
                     Jsonb(detail_fields(payload), dumps=_payload_json),
                 )
             )
+
+    if unchanged:
+        with (
+            connection.cursor() as cursor,
+            cursor.copy("COPY condition_result_unchanged FROM STDIN") as copy,
+        ):
+            for key in unchanged:
+                copy.write_row(key)
 
 
 def _create_result_old_compare(connection):
@@ -513,6 +545,11 @@ def _merge_result_stage(connection, computed_at):
     connection.execute(
         "CREATE UNIQUE INDEX ON condition_result_insert"
         "(spot_id,activity,mode,target_start)"
+    )
+    connection.execute(
+        "INSERT INTO condition_result_reuse "
+        "SELECT spot_id,activity,'forecast',target_start "
+        "FROM condition_result_unchanged"
     )
     # The complete generation itself confirms every unchanged live interval.
     # Updating each result tuple just to repeat that fact creates large heap
@@ -788,7 +825,13 @@ def publish_conditions(settings, *, records, computed_at, source_revision):
         # must not consume the database statement timeout while COPY is open.
         for batch in batched(records, 500, strict=False):
             retained = list(retention.records(batch))
-            _copy_result_batch(c, retained, generation[0])
+            _copy_result_batch(
+                c,
+                retained,
+                generation[0],
+                forecast_digests=retention.forecast_digests,
+                computed_at=computed_at,
+            )
             count += len(retained)
         # Close corrected places before reuse comparison. Keep history up to
         # the first correction, even if a second edit arrived before publication.

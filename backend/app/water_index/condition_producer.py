@@ -5,9 +5,13 @@ revisions, links and authority records are loaded once; target selection then
 uses indexed in-memory evidence, without a query per place/activity/hour.
 """
 
+import hashlib
+import json
+import zlib
 from bisect import bisect_right
 from collections import OrderedDict, defaultdict
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from math import asin, cos, degrees, radians, sin, sqrt
 from zoneinfo import ZoneInfo
 
@@ -169,6 +173,34 @@ def _load_inputs(c, now, start, end):
             500_000,
         )
     return ProjectionInputs(places, stations, presence, mappings, authorities, rows)
+
+
+class ForecastCache:
+    """Per-worker, KST-day bounded cache of raw forecasts before retention."""
+
+    def __init__(self):
+        self.day = None
+        self.entries = {}
+        self.size = 0
+
+    def begin(self, day):
+        if day != self.day:
+            self.entries.clear()
+            self.size = 0
+            self.day = day
+
+    def admits(self, key):
+        return key in self.entries or (
+            len(self.entries) < 4096 and self.size < 12 * 1024**2 - 65536
+        )
+
+    def store(self, key, signature, payloads):
+        if old := self.entries.pop(key, None):
+            self.size -= len(old[1])
+        data = zlib.compress(json.dumps(payloads, ensure_ascii=False).encode(), 1)
+        if self.size + len(data) <= 12 * 1024**2:
+            self.entries[key] = signature, data
+            self.size += len(data)
 
 
 class ProjectionInputs:
@@ -407,10 +439,7 @@ class ProjectionInputs:
         times = sorted(boundaries)
         return list(zip(times, times[1:], strict=False))
 
-    def envelope(self, place, q, at, as_of):
-        allowed, requested, source_names = _requested(
-            q.activity, q.mode, place.get("place_kind")
-        )
+    def _select(self, place, q, at, as_of, source_names):
         links = self.links(place, q, at, as_of, source_names)
         rows = self.selected_rows(links, q.mode, source_names, at)
         authorities = [
@@ -420,7 +449,15 @@ class ProjectionInputs:
         ]
         if len(authorities) > 100:
             raise HTTPException(422, "response_scope_too_large")
-        authority = authority_conditions(authorities, q, at, as_of)
+        return links, rows, authority_conditions(authorities, q, at, as_of)
+
+    def envelope(self, place, q, at, as_of, *, selected=None):
+        allowed, requested, source_names = _requested(
+            q.activity, q.mode, place.get("place_kind")
+        )
+        links, rows, authority = selected or self._select(
+            place, q, at, as_of, source_names
+        )
         key = None
         if q.as_of is None:
             key = (
@@ -524,9 +561,47 @@ class ProjectionInputs:
     def records(self, now, start, end):
         return list(self.iter_records(now, start, end))
 
-    def iter_records(self, now, start, end):
+    def _payloads(self, place, q, names, intervals, now, cache):
+        if q.mode != "forecast" or cache is None:
+            for begin, finish in intervals:
+                cutoff = max(now, begin) if q.mode == "observation" else now
+                yield (
+                    begin,
+                    finish,
+                    self.envelope(place, q, begin, cutoff).model_dump(mode="json"),
+                )
+            return
+        # The loader already filters issue/fetch times against now. Re-select
+        # links and official restrictions at each target before testing reuse.
+        # Hash full rows (including corrected values), not just provider IDs.
+        for spans in batched(intervals, 24, strict=False):
+            key = place["id"], q.activity, spans[0][0]
+            if not cache.admits(key):
+                yield from self._payloads(place, q, names, spans, now, None)
+                continue
+            selected = [self._select(place, q, at, now, names) for at, _ in spans]
+            signature = hashlib.sha256(repr((place, spans, selected)).encode()).digest()
+            cached = cache.entries.get(key)
+            if cached and cached[0] == signature:
+                payloads = json.loads(zlib.decompress(cached[1]))
+                for payload in payloads:
+                    payload["as_of"] = now.isoformat().replace("+00:00", "Z")
+            else:
+                payloads = [
+                    self.envelope(place, q, at, now, selected=inputs).model_dump(
+                        mode="json"
+                    )
+                    for (at, _), inputs in zip(spans, selected, strict=True)
+                ]
+                cache.store(key, signature, payloads)
+            for (begin, finish), payload in zip(spans, payloads, strict=True):
+                yield begin, finish, payload
+
+    def iter_records(self, now, start, end, *, forecast_cache=None):
         """Yield complete intervals without retaining every large JSON payload."""
         count = 0
+        if forecast_cache is not None:
+            forecast_cache.begin(start)
         for place in self.places:
             for activity in ACTIVITIES:
                 for mode in ("observation", "forecast"):
@@ -538,7 +613,7 @@ class ProjectionInputs:
                     )
                     previous = None
                     previous_content = None
-                    for begin, finish in self.intervals(
+                    intervals = self.intervals(
                         place,
                         q,
                         source_names,
@@ -546,14 +621,10 @@ class ProjectionInputs:
                         min(end, start + timedelta(days=7))
                         if mode == "observation"
                         else end,
+                    )
+                    for begin, finish, payload in self._payloads(
+                        place, q, source_names, intervals, now, forecast_cache
                     ):
-                        # Future observation intervals only capture known expiry
-                        # transitions. They never include unknown future readings;
-                        # the snapshot reader supplies the actual query cutoff.
-                        cutoff = max(now, begin) if mode == "observation" else now
-                        payload = self.envelope(place, q, begin, cutoff).model_dump(
-                            mode="json"
-                        )
                         content = {
                             k: v for k, v in payload.items() if k not in {"at", "as_of"}
                         }
@@ -578,7 +649,7 @@ class ProjectionInputs:
                         yield previous
 
 
-def produce_conditions(settings, *, now=None):
+def produce_conditions(settings, *, now=None, forecast_cache=None):
     """Publish all shared condition results atomically, outside HTTP handling."""
     from app.water_index.condition_storage import (
         projection_is_current,
@@ -599,7 +670,7 @@ def produce_conditions(settings, *, now=None):
         # Older days belong to the retained daily results, not this rebuild.
         end = start + timedelta(days=8)
         inputs = _load_inputs(c, now, start, end)
-    records = inputs.iter_records(now, start, end)
+    records = inputs.iter_records(now, start, end, forecast_cache=forecast_cache)
     return publish_conditions(
         settings, records=records, computed_at=now, source_revision=source_revision
     )

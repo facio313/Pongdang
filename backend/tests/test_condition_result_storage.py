@@ -305,7 +305,22 @@ def test_kst_d8_results_are_deleted_and_crossing_interval_is_clipped(database):
         ).fetchone() == (0,)
 
 
-def test_only_changed_future_interval_rewrites_detail(database):
+def test_only_changed_future_interval_rewrites_detail(database, monkeypatch):
+    from app.water_index import condition_storage
+
+    staged = []
+    original_merge = condition_storage._merge_result_stage
+
+    def observe_stage(connection, computed_at):
+        staged.append(
+            connection.execute(
+                "SELECT (SELECT count(*) FROM condition_result_stage),"
+                "(SELECT count(*) FROM condition_result_unchanged)"
+            ).fetchone()
+        )
+        return original_merge(connection, computed_at)
+
+    monkeypatch.setattr(condition_storage, "_merge_result_stage", observe_stage)
     store_batch(database, source())
     _, spot = station(database)
     start = datetime.now(UTC) + timedelta(hours=1)
@@ -362,6 +377,7 @@ def test_only_changed_future_interval_rewrites_detail(database):
             "SELECT generation_id,content_digest "
             "FROM pongdang_data.condition_result ORDER BY target_start"
         ).fetchall()
+    assert staged == [(3, 0), (1, 2)]
     assert latest[1] == 2
     assert [row[0] for row in result] == [original[0][0], latest[0], original[2][0]]
     assert result[0][1] == original[0][1]

@@ -733,3 +733,57 @@ def test_week_of_forecasts_collapses_issue_history_with_constant_bulk_queries(da
         assert all(
             m.evidence[0].issued_at == base - timedelta(hours=1) for m in result.metrics
         )
+
+
+def test_forecast_cache_reuses_only_identical_selected_inputs(database, monkeypatch):
+    from app.water_index import condition_producer as producer
+
+    now = datetime.now(UTC) - timedelta(minutes=2)
+    target = now + timedelta(hours=2)
+    put(
+        database,
+        provider="kma_short_forecast",
+        station="forecast-reuse",
+        identity="forecast-cache-target",
+        observed=target,
+        fetched=now,
+        issued=now - timedelta(hours=1),
+        until=target + timedelta(hours=1),
+        values=[Value(name="air_temperature", numeric_value=22, unit="degC")],
+        mode="forecast",
+    )
+    cache = producer.ForecastCache()
+    original = producer.assemble_conditions
+    calls = []
+
+    def counted(**kwargs):
+        if kwargs["q"].mode == "forecast":
+            calls.append(kwargs["at"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(producer, "assemble_conditions", counted)
+
+    def run(clock, *, cached=True):
+        loaded, start, end = inputs(database, clock)
+        return list(
+            loaded.iter_records(
+                clock, start, end, forecast_cache=cache if cached else None
+            )
+        )
+
+    first = run(now)
+    assert first and calls
+    calls.clear()
+    later = now + timedelta(seconds=1)
+    second = run(later)
+    assert not calls
+    assert second == run(later, cached=False)
+    with connect(database) as c:
+        c.execute(
+            "UPDATE pongdang_data.conditions_observationmetric "
+            "SET numeric_value=16 WHERE mode='forecast'"
+        )
+    calls.clear()
+    revised = run(later)
+    assert calls and revised != second
+    assert revised == run(later, cached=False)
