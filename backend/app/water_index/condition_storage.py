@@ -346,11 +346,6 @@ def _create_result_old_compare(connection, computed_at):
         "CREATE INDEX condition_result_old_compare_key ON "
         "condition_result_old_compare(spot_id,activity,mode,target_start)"
     )
-    connection.execute(
-        "CREATE INDEX condition_result_old_compare_lookup ON "
-        "condition_result_old_compare"
-        "(spot_id,activity,mode,content_digest,target_start)"
-    )
     connection.execute("ANALYZE condition_result_old_compare")
 
 
@@ -414,6 +409,57 @@ def _insert_missing_result_history(connection, computed_at):
     ).rowcount
 
 
+def _plan_result_changes(connection, computed_at):
+    """Compute coverage once per key, even when the staged delta is tiny."""
+    connection.execute("ANALYZE condition_result_stage_compare")
+    # A correlated aggregate can rescan a nearly empty stage for every old
+    # row. Group before joining so the cost is bounded by the two input sets.
+    connection.execute(
+        "CREATE TEMP TABLE condition_result_reuse ON COMMIT DROP AS "
+        "SELECT r.spot_id,r.activity,r.mode,r.target_start,r.target_end,"
+        "r.content_digest FROM condition_result_old_compare r JOIN ("
+        "SELECT spot_id,activity,mode,content_digest,"
+        "range_agg(tstzrange(target_start,target_end,'[)')) AS spans "
+        "FROM condition_result_stage_compare "
+        "GROUP BY spot_id,activity,mode,content_digest) staged "
+        "USING (spot_id,activity,mode,content_digest) "
+        "WHERE r.target_end>%s AND staged.spans @> "
+        "tstzrange(greatest(r.target_start,%s),r.target_end,'[)')",
+        [computed_at, computed_at],
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX ON condition_result_reuse"
+        "(spot_id,activity,mode,target_start)"
+    )
+    connection.execute("ANALYZE condition_result_reuse")
+    # Subtract all reusable ranges of the same content, preserving gaps and
+    # keeping each contiguous replacement tied to its original staged payload.
+    connection.execute(
+        "CREATE TEMP TABLE condition_result_insert ON COMMIT DROP AS "
+        "SELECT s.spot_id,s.activity,s.mode,s.source_start,"
+        "lower(gap) AS target_start,upper(gap) AS target_end "
+        "FROM condition_result_stage_compare s LEFT JOIN ("
+        "SELECT spot_id,activity,mode,content_digest,"
+        "range_agg(tstzrange(target_start,target_end,'[)')) AS spans "
+        "FROM condition_result_reuse "
+        "GROUP BY spot_id,activity,mode,content_digest) kept "
+        "USING (spot_id,activity,mode,content_digest) "
+        "CROSS JOIN LATERAL unnest("
+        "tstzmultirange(tstzrange(s.target_start,s.target_end,'[)')) - "
+        "coalesce(kept.spans,'{}'::tstzmultirange)) AS gaps(gap)"
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX ON condition_result_insert"
+        "(spot_id,activity,mode,target_start)"
+    )
+    connection.execute("ANALYZE condition_result_insert")
+    connection.execute(
+        "INSERT INTO condition_result_reuse (spot_id,activity,mode,target_start) "
+        "SELECT spot_id,activity,mode,target_start FROM condition_result_unchanged"
+    )
+    connection.execute("ANALYZE condition_result_reuse")
+
+
 def _merge_result_stage(connection, computed_at):
     """Freeze elapsed intervals and only replace changed live result segments."""
     # A 100k-row future window is larger than the ordinary 10-second SQL limit.
@@ -456,62 +502,7 @@ def _merge_result_stage(connection, computed_at):
         "WHERE target_start<%s",
         [computed_at, computed_at],
     )
-    connection.execute(
-        "CREATE INDEX condition_result_stage_compare_lookup ON "
-        "condition_result_stage_compare"
-        "(spot_id,activity,mode,content_digest,target_start)"
-    )
-    connection.execute("ANALYZE condition_result_stage_compare")
-    # A stage interval can be split differently from an old interval. A row is
-    # reusable when equal-content stage intervals cover all of its live part.
-    # PostgreSQL range_agg checks the whole union, including gaps.
-    connection.execute(
-        "CREATE TEMP TABLE condition_result_reuse ON COMMIT DROP AS "
-        "SELECT r.spot_id,r.activity,r.mode,r.target_start "
-        "FROM condition_result_old_compare r WHERE r.target_end>%s AND ("
-        "SELECT range_agg(tstzrange("
-        "greatest(s.target_start,r.target_start,%s),"
-        "least(s.target_end,r.target_end),'[)')) "
-        "FROM condition_result_stage_compare s WHERE s.spot_id=r.spot_id "
-        "AND s.activity=r.activity AND s.mode=r.mode "
-        "AND s.content_digest=r.content_digest "
-        "AND s.target_start<r.target_end "
-        "AND s.target_end>greatest(r.target_start,%s)) "
-        "@> tstzrange(greatest(r.target_start,%s),r.target_end,'[)')",
-        [computed_at] * 4,
-    )
-    connection.execute(
-        "CREATE UNIQUE INDEX ON condition_result_reuse"
-        "(spot_id,activity,mode,target_start)"
-    )
-    # A new observation can straddle several old rows. Subtract the union of
-    # reusable intervals, leaving one range per connected gap. Never bridge a
-    # retained middle interval or duplicate JSON for obsolete boundaries.
-    connection.execute(
-        "CREATE TEMP TABLE condition_result_insert ON COMMIT DROP AS "
-        "SELECT s.spot_id,s.activity,s.mode,s.source_start,"
-        "lower(gap) AS target_start,upper(gap) AS target_end "
-        "FROM condition_result_stage_compare s CROSS JOIN LATERAL unnest("
-        "tstzmultirange(tstzrange(s.target_start,s.target_end,'[)')) - "
-        "coalesce((SELECT range_agg(tstzrange(r.target_start,r.target_end,'[)')) "
-        "FROM condition_result_old_compare r JOIN condition_result_reuse u "
-        "ON u.spot_id=r.spot_id AND u.activity=r.activity "
-        "AND u.mode=r.mode AND u.target_start=r.target_start "
-        "WHERE r.spot_id=s.spot_id AND r.activity=s.activity "
-        "AND r.mode=s.mode AND r.content_digest=s.content_digest "
-        "AND r.target_start<s.target_end AND r.target_end>s.target_start),"
-        "'{}'::tstzmultirange)) AS gaps(gap)"
-    )
-    connection.execute(
-        "CREATE UNIQUE INDEX ON condition_result_insert"
-        "(spot_id,activity,mode,target_start)"
-    )
-    connection.execute("ANALYZE condition_result_insert")
-    connection.execute(
-        "INSERT INTO condition_result_reuse "
-        "SELECT spot_id,activity,mode,target_start FROM condition_result_unchanged"
-    )
-    connection.execute("ANALYZE condition_result_reuse")
+    _plan_result_changes(connection, computed_at)
     # The complete generation itself confirms every unchanged live interval.
     # Updating each result tuple just to repeat that fact creates large heap
     # and WAL churn even when all display JSON stays untouched.
