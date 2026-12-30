@@ -522,3 +522,33 @@ def test_job_gates_skip_busy_cleanup_and_new_worker_without_backoff(
     assert job_state() == before_job
     assert worker.run_due(database, [job], force=True)[0]["state"] == "succeeded"
     assert calls == [name]
+
+
+def test_condition_reference_scan_crosses_empty_and_duplicate_pages(database):
+    now = datetime.now(UTC)
+    protected, metric = put(database, "last-detail", now - timedelta(days=80))
+    obsolete, _ = put(database, "obsolete-detail", now - timedelta(days=90))
+    put(database, "current", now - timedelta(minutes=1))
+    _, spot = station(database, "kma_aws")
+    with connect(database) as c:
+        # Same composite key prefix on every page. The last detail only has
+        # a metric reference and the middle page has no new references.
+        c.execute(
+            "WITH g AS (INSERT INTO pongdang_data.condition_generation "
+            "(source_revision,model_version,computed_at,record_count,result_published) "
+            "VALUES (1,'fixture',now(),257,true) RETURNING id) "
+            "INSERT INTO pongdang_data.condition_result "
+            "(generation_id,spot_id,activity,mode,target_start,target_end,"
+            "content_digest,evidence_at,evidence_as_of,support_status,safety_status,"
+            "retained,detail) "
+            "SELECT g.id,%s,'swim','forecast',now()+n*interval '1 minute',"
+            "now()+(n+1)*interval '1 minute','fixture',now(),now(),"
+            "'unknown','unknown',false,"
+            "CASE WHEN n=257 THEN %s::jsonb ELSE '{}'::jsonb END "
+            "FROM g CROSS JOIN generate_series(1,257) n",
+            [spot, Jsonb({"metrics": [{"evidence": [{"metric_id": metric}]}]})],
+        )
+    assert retention.prune_source_history(database)["deleted"] > 0
+    remaining = saved(database)
+    assert protected in remaining
+    assert obsolete not in remaining

@@ -41,8 +41,11 @@ def test_explicit_past_target_reads_published_conditions_and_recommendation(
     day_start = now.astimezone(ZoneInfo("Asia/Seoul")).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
-    source_time = day_start - timedelta(hours=12)
-    target = source_time + timedelta(minutes=10)
+    # Yesterday is outside the published window. Exercise a completed
+    # interval from today, including when this runs just after midnight.
+    step = min(timedelta(minutes=5), (now - day_start) / 4)
+    source_time = now - 3 * step
+    target = source_time + 2 * step
     store_batch(
         database,
         source(
@@ -55,7 +58,7 @@ def test_explicit_past_target_reads_published_conditions_and_recommendation(
         ),
     )
     _, spot = station(database)
-    assert produce_conditions(database, now=source_time + timedelta(minutes=5)) > 0
+    assert produce_conditions(database, now=source_time + step) > 0
     # A newer, different value must not replace the explicitly selected target.
     store_batch(
         database,
@@ -79,6 +82,14 @@ def test_explicit_past_target_reads_published_conditions_and_recommendation(
     monkeypatch.setattr("app.water_index.condition_api.read_conditions", forbidden)
 
     with TestClient(create_app(database)) as client:
+        previous_day = (day_start - timedelta(hours=12)).isoformat()
+        assert (
+            client.get(
+                BASE + "/conditions",
+                params=params | {"activity": "swim", "at": previous_day},
+            ).status_code
+            == 422
+        )
         response = client.get(
             BASE + "/conditions", params=params | {"activity": "swim"}
         )

@@ -105,26 +105,20 @@ def _keep_references(connection):
         ("notification_event", "payload", ("id",)),
         ("notification_evaluation", "payload", ("id",)),
     ):
-        for predicate, params in _pages(connection, table, keys):
-            # Read and decompress each payload once, in bounded keyset pages.
-            # InputDTO also permits a metric reference without a snapshot ID.
-            connection.execute(
-                sql.SQL(
-                    "INSERT INTO source_retention_refs SELECT DISTINCT v.metric,v.id "
-                    "FROM (SELECT {column} FROM {table} WHERE {predicate}) t "
-                    "CROSS JOIN LATERAL jsonb_path_query(t.{column},"
-                    "'$.** ? (exists(@.snapshot_id) || exists(@.metric_id))') ref "
-                    "CROSS JOIN LATERAL (VALUES "
-                    "(false,(ref->>'snapshot_id')::bigint),"
-                    "(true,(ref->>'metric_id')::bigint)) v(metric,id) "
-                    "WHERE v.id IS NOT NULL ON CONFLICT DO NOTHING"
-                ).format(
-                    table=sql.Identifier("pongdang_data", table),
-                    column=sql.Identifier(column),
-                    predicate=predicate,
-                ),
-                params,
-            )
+        # InputDTO also permits a metric reference without a snapshot ID.
+        _scan_references(
+            connection,
+            table,
+            column,
+            keys,
+            "INSERT INTO source_retention_refs SELECT DISTINCT v.metric,v.id "
+            "FROM page t CROSS JOIN LATERAL jsonb_path_query(t.payload,"
+            "'$.** ? (exists(@.snapshot_id) || exists(@.metric_id))') ref "
+            "CROSS JOIN LATERAL (VALUES "
+            "(false,(ref->>'snapshot_id')::bigint),"
+            "(true,(ref->>'metric_id')::bigint)) v(metric,id) "
+            "WHERE v.id IS NOT NULL ON CONFLICT DO NOTHING",
+        )
     connection.execute(
         "INSERT INTO source_retention_keep "
         "SELECT id FROM source_retention_refs WHERE NOT metric "
@@ -132,51 +126,55 @@ def _keep_references(connection):
         "JOIN pongdang_data.conditions_observationmetric m ON m.id=r.id "
         "WHERE r.metric AND m.snapshot_id IS NOT NULL ON CONFLICT DO NOTHING"
     )
-    for predicate, params in _pages(connection, "quality_analysis", ("analysis_id",)):
-        connection.execute(
-            sql.SQL(
-                "INSERT INTO source_retention_keep SELECT DISTINCT "
-                "substring(ref#>>'{{}}' from 21)::bigint FROM "
-                "(SELECT payload FROM pongdang_data.quality_analysis "
-                "WHERE {}) q CROSS JOIN LATERAL "
-                "jsonb_path_query(q.payload,'$.official_sources[*].evidence_id') ref "
-                "WHERE ref#>>'{{}}' ~ '^collection-snapshot:[0-9]+$' "
-                "ON CONFLICT DO NOTHING"
-            ).format(predicate),
-            params,
-        )
+    _scan_references(
+        connection,
+        "quality_analysis",
+        "payload",
+        ("analysis_id",),
+        "INSERT INTO source_retention_keep SELECT DISTINCT "
+        "substring(ref#>>'{}' from 21)::bigint "
+        "FROM page q CROSS JOIN LATERAL "
+        "jsonb_path_query(q.payload,'$.official_sources[*].evidence_id') ref "
+        "WHERE ref#>>'{}' ~ '^collection-snapshot:[0-9]+$' "
+        "ON CONFLICT DO NOTHING",
+    )
 
 
-def _pages(connection, table, keys):
-    """Locate payload-page boundaries using only a table's primary-key index."""
+def _scan_references(connection, table, column, keys, insert):
+    """Bound each JSON scan before expanding evidence, under the existing locks."""
     columns = sql.SQL(",").join(map(sql.Identifier, keys))
     descending = sql.SQL(",").join(
         sql.SQL("{} DESC").format(sql.Identifier(key)) for key in keys
     )
     placeholders = sql.SQL(",").join(sql.Placeholder() for _ in keys)
-    lower, params = sql.SQL("true"), []
+    # Some condition details contain hundreds of nested source entries. Read
+    # a smaller page and advance by its last *input* key, even if every ID was
+    # already seen. A failed statement aborts cleanup before any source deletion.
+    size = 128 if table == "condition_result" else 500
+    lower, params = sql.SQL("true"), ()
     while True:
         last = connection.execute(
             sql.SQL(
-                "SELECT {columns} FROM (SELECT {columns} FROM {table} "
-                "WHERE {lower} ORDER BY {columns} LIMIT 500) page "
+                "WITH page AS MATERIALIZED ("
+                "SELECT {columns},{column} AS payload FROM {table} "
+                "WHERE {lower} ORDER BY {columns} LIMIT {size}), "
+                "saved AS ({insert}) SELECT {columns} FROM page "
                 "ORDER BY {descending} LIMIT 1"
             ).format(
                 columns=columns,
+                column=sql.Identifier(column),
                 table=sql.Identifier("pongdang_data", table),
                 lower=lower,
+                size=sql.Literal(size),
+                insert=sql.SQL(insert),
                 descending=descending,
             ),
             params,
         ).fetchone()
         if last is None:
             return
-        yield (
-            sql.SQL("{} AND ({})<=({})").format(lower, columns, placeholders),
-            [*params, *last],
-        )
         lower = sql.SQL("({})>({})").format(columns, placeholders)
-        params = list(last)
+        params = last
 
 
 def _keep_inputs(connection, now, start, end):

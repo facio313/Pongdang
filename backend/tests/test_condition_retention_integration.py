@@ -15,7 +15,7 @@ from app.main import create_app
 from app.schema import connect, initialize
 from app.water_index import condition_retention
 from app.water_index.condition_api import ConditionQuery
-from app.water_index.condition_producer import produce_conditions
+from app.water_index.condition_producer import KST, produce_conditions
 from app.water_index.condition_result import RESULT_COLUMNS
 from app.water_index.condition_storage import (
     MODEL_VERSION,
@@ -41,10 +41,13 @@ def read(settings, spot, now):
 
 def test_expired_snapshot_survives_multiple_publications_and_new_clients(database):
     now = datetime.now(UTC)
+    # Keep all four publications within the product's current KST day.
+    today = now.astimezone(KST).replace(hour=0, minute=0, second=0, microsecond=0)
+    step = min(timedelta(hours=1), (now - today) / 5)
     original = source(
-        fetched_at=now - timedelta(hours=4),
-        observed_at=now - timedelta(hours=4, minutes=5),
-        valid_until=now - timedelta(hours=3),
+        fetched_at=now - 4 * step,
+        observed_at=now - 4 * step - timedelta(minutes=5),
+        valid_until=now - 3 * step,
         values=[
             Value(name="air_temperature", numeric_value=22, unit="degC"),
             Value(name="wind_speed", numeric_value=2, unit="m/s"),
@@ -58,7 +61,7 @@ def test_expired_snapshot_survives_multiple_publications_and_new_clients(databas
     # Each subsequent collection only has one component. Publish its new value
     # while retaining the independent wind component and original provenance.
     for offset in (3, 2, 1):
-        fetched = now - timedelta(hours=offset)
+        fetched = now - offset * step
         store_batch(
             database,
             source(

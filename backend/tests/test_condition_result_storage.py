@@ -230,6 +230,11 @@ def test_kst_d8_results_are_deleted_and_crossing_interval_is_clipped(database):
         .replace(hour=0, minute=0, second=0, microsecond=0)
     )
     cutoff = today
+    # The second publication must see a completed historical interval, even
+    # when the test runs during the first hour of the KST day.
+    history_end = min(
+        cutoff + timedelta(hours=1), cutoff + (datetime.now(UTC) - cutoff) / 2
+    )
     old_at = cutoff - timedelta(hours=4)
     with connect(database) as connection:
         revision = projection_revision(connection)
@@ -264,7 +269,7 @@ def test_kst_d8_results_are_deleted_and_crossing_interval_is_clipped(database):
                 record(
                     "swim",
                     cutoff - timedelta(hours=1),
-                    cutoff + timedelta(hours=1),
+                    history_end,
                     old_at,
                 ),
             ],
@@ -278,7 +283,7 @@ def test_kst_d8_results_are_deleted_and_crossing_interval_is_clipped(database):
             "SELECT target_start,target_end FROM pongdang_data.condition_result "
             "WHERE spot_id=%s AND activity='swim' ORDER BY target_start",
             [spot],
-        ).fetchall() == [(cutoff, cutoff + timedelta(hours=1))]
+        ).fetchall() == [(cutoff, history_end)]
     current_at = datetime.now(UTC)
     assert (
         publish_conditions(
@@ -297,7 +302,7 @@ def test_kst_d8_results_are_deleted_and_crossing_interval_is_clipped(database):
             "WHERE spot_id=%s AND activity='swim' ORDER BY target_start",
             [spot],
         ).fetchall()
-        assert rows == [(cutoff, cutoff + timedelta(hours=1))]
+        assert rows == [(cutoff, history_end)]
         assert connection.execute(
             "SELECT count(*) FROM pongdang_data.condition_result "
             "WHERE target_start<%s OR target_end<=%s",
@@ -592,3 +597,112 @@ def test_missing_key_after_hard_invalidation_does_not_revive_old_score(database)
     assert summary.condition_score.status == "unavailable"
     assert summary.condition_score.score is None
     assert summary.retention_allowed is False
+
+
+def test_observation_replaces_midnight_copies_but_keeps_reusable_island(
+    database, monkeypatch
+):
+    from test_condition_producer_integration import inputs
+
+    from app.water_index import condition_storage
+    from app.water_index.conditions import summarize_conditions
+
+    now = datetime.now(UTC)
+    today = now.astimezone(KST).replace(hour=0, minute=0, second=0, microsecond=0)
+    first = now - min(timedelta(minutes=2), (now - today) / 2)
+    second = first + (now - first) / 2
+    store_batch(
+        database,
+        source(
+            fetched_at=first - timedelta(minutes=1),
+            valid_until=today + timedelta(days=6),
+        ),
+    )
+    _, spot = station(database)
+    query = ConditionQuery(spot_id=spot, activity="swim", mode="observation")
+    loaded, _, _ = inputs(database, first)
+    place = next(p for p in loaded.places if p["id"] == spot)
+    original = loaded.envelope(place, query, first, first)
+    assert original.condition_score.score is not None
+    payload = original.model_dump(mode="json")
+    with connect(database) as connection:
+        revision = projection_revision(connection)
+
+    def record(start, end, name):
+        return dict(
+            spot_id=spot,
+            activity="swim",
+            mode="observation",
+            target_start=start,
+            target_end=end,
+            payload={**payload, "place_name": name},
+        )
+
+    def publish(at, records):
+        assert publish_conditions(
+            database, records=records, computed_at=at, source_revision=revision
+        ) == len(records)
+
+    def rows():
+        with connect(database) as connection:
+            return connection.execute(
+                "SELECT target_start,target_end,place_name,ctid,generation_id "
+                "FROM pongdang_data.condition_result ORDER BY target_start"
+            ).fetchall()
+
+    boundaries = [first, *(today + timedelta(days=d) for d in range(1, 6))]
+    publish(
+        first,
+        [
+            record(begin, end, "same" if n == 2 else "old")
+            for n, (begin, end) in enumerate(
+                zip(boundaries, boundaries[1:], strict=False)
+            )
+        ],
+    )
+    prior = rows()
+    publish(second, [record(second, boundaries[-1], "same")])
+    saved = rows()
+    assert [r[:3] for r in saved] == [
+        (first, second, "old"),
+        (second, boundaries[2], "same"),
+        (boundaries[2], boundaries[3], "same"),
+        (boundaries[3], boundaries[5], "same"),
+    ]
+    assert saved[2] == prior[2]
+    # A repeated observation spanning the publication clock needs only its
+    # original key. No new temporary evidence or permanent row is necessary.
+    stages = []
+    merge = condition_storage._merge_result_stage
+
+    def inspect(connection, computed_at):
+        stages.append(
+            connection.execute(
+                "SELECT count(*) FROM condition_result_stage"
+            ).fetchone()[0]
+        )
+        return merge(connection, computed_at)
+
+    monkeypatch.setattr(condition_storage, "_merge_result_stage", inspect)
+    publish(
+        now, [record(max(now, start), end, name) for start, end, name, *_ in saved[1:]]
+    )
+    assert stages == [0]
+    assert rows() == saved
+    # Simulate reads on both sides of midnight without future observations.
+    for at, name in [
+        (first, "old"),
+        (second, "same"),
+        (now, "same"),
+        *((at, "same") for at in boundaries[1:-1]),
+    ]:
+        reader = DataReader(database)
+        target = query.model_copy(update={"at": at})
+        clock = max(now, at)
+        result = asyncio.run(read_condition_set(reader, [target], now=clock))[0]
+        summary = asyncio.run(read_condition_summaries(reader, [target], now=clock))[0]
+        assert result.place_name == name
+        assert result.condition_score == original.condition_score
+        assert result.metrics == original.metrics
+        assert result.at == at
+        assert summary == summarize_conditions(result)

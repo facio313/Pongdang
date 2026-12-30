@@ -17,6 +17,7 @@ from app.schema import connect, initialize, retire_condition_snapshots
 from app.water_index.condition_api import ConditionQuery
 from app.water_index.condition_producer import produce_conditions
 from app.water_index.condition_storage import (
+    MODEL_VERSION,
     _unavailable,
     projection_due,
     projection_is_current,
@@ -58,6 +59,8 @@ def _legacy_snapshots(settings):
 
 def test_retirement_refuses_until_a_new_nonempty_result_is_published(database):
     spot, revision, legacy_generation, computed_at = _legacy_snapshots(database)
+    with connect(database) as connection:
+        connection.execute("UPDATE pongdang_data.schema_version SET version=20")
     with pytest.raises(ValueError, match="newer result generation"):
         retire_condition_snapshots(database)
 
@@ -280,8 +283,10 @@ def test_v20_backfill_marks_only_the_completed_result_generation(database):
 
 def test_v20_backfill_and_repair_keep_latest_missing_history(database):
     now = datetime.now(UTC)
-    target_start = now - timedelta(hours=3)
-    target_end = now - timedelta(hours=2)
+    today = now.astimezone(KST).replace(hour=0, minute=0, second=0, microsecond=0)
+    step = min(timedelta(hours=1), (now - today) / 4)
+    target_start = now - 3 * step
+    target_end = now - 2 * step
     with connect(database) as connection:
         spot = connection.execute(
             "INSERT INTO pongdang_data.spots_waterspot(name) "
@@ -290,14 +295,14 @@ def test_v20_backfill_and_repair_keep_latest_missing_history(database):
         revision = projection_revision(connection)
         generations = []
         for name, computed_at in (
-            ("Older legacy result", now - timedelta(minutes=10)),
-            ("Latest legacy result", now - timedelta(minutes=5)),
+            ("Older legacy result", now - step / 6),
+            ("Latest legacy result", now - step / 12),
         ):
             generation = connection.execute(
                 "INSERT INTO pongdang_data.condition_generation "
                 "(source_revision,model_version,computed_at,record_count) "
-                "VALUES(%s,'1.0.0',%s,1) RETURNING id",
-                [revision, computed_at],
+                "VALUES(%s,%s,%s,1) RETURNING id",
+                [revision, MODEL_VERSION, computed_at],
             ).fetchone()[0]
             payload = _unavailable(
                 ConditionQuery(spot_id=spot, activity="swim", mode="forecast"),
@@ -329,6 +334,9 @@ def test_v20_backfill_and_repair_keep_latest_missing_history(database):
         connection.execute("UPDATE pongdang_data.schema_version SET version=19")
 
     assert initialize(database)
+    # The explicit legacy repair command is only available on v20/v21.
+    with connect(database) as connection:
+        connection.execute("UPDATE pongdang_data.schema_version SET version=20")
 
     def stored_history():
         with connect(database) as connection:
@@ -400,7 +408,7 @@ def test_v20_backfill_and_repair_keep_latest_missing_history(database):
                     spot_id=spot,
                     activity="swim",
                     mode="forecast",
-                    at=target_start + timedelta(minutes=30),
+                    at=target_start + step / 2,
                     as_of=now,
                 )
             ],

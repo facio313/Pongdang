@@ -248,7 +248,8 @@ def projection_urgent(connection):
 def _create_result_stage(connection):
     connection.execute(
         "CREATE TEMP TABLE IF NOT EXISTS condition_result_unchanged "
-        "(spot_id bigint,activity text,target_start timestamptz) ON COMMIT DROP"
+        "(spot_id bigint,activity text,mode text,target_start timestamptz) "
+        "ON COMMIT DROP"
     )
     connection.execute(
         "CREATE TEMP TABLE condition_result_stage "
@@ -257,7 +258,7 @@ def _create_result_stage(connection):
 
 
 def _copy_result_batch(
-    connection, records, generation_id, *, forecast_digests=None, computed_at=None
+    connection, records, generation_id, *, interval_digests=None, computed_at=None
 ):
     unchanged = []
     with (
@@ -271,21 +272,15 @@ def _copy_result_batch(
             if payload.get("contract_version") != "water-conditions.v1":
                 raise ValueError("A published result requires a condition envelope")
             digest = content_digest(payload)
-            # Only bypass staging for an entire, identical future interval.
-            # Crossings and gaps must still go through history/split handling.
-            if (
-                forecast_digests
-                and record["mode"] == "forecast"
-                and record["target_start"] >= computed_at
-            ):
-                key = (
-                    record["spot_id"],
-                    record["activity"],
-                    record["target_start"],
-                    record["target_end"],
+            # Only skip an exact match for the entire remaining interval.
+            # Keep the original start for a row that also carries past history.
+            if interval_digests and record["target_start"] >= computed_at:
+                key = (record["spot_id"], record["activity"], record["mode"])
+                previous = interval_digests.get(
+                    (*key, record["target_start"], record["target_end"])
                 )
-                if forecast_digests.get(key) == digest:
-                    unchanged.append(key[:3])
+                if previous and previous[1] == digest:
+                    unchanged.append((*key, previous[0]))
                     continue
             water, expires_at = summary_fields(payload)
             copy.write_row(
@@ -320,8 +315,16 @@ def _copy_result_batch(
                 copy.write_row(key)
 
 
-def _create_result_old_compare(connection):
-    """Project readable old intervals once, without repeatedly probing JSON heaps."""
+def _create_result_old_compare(connection, computed_at):
+    """Include live intervals and just the history this stage could backfill."""
+    # A late-day publication can have over a million elapsed observations.
+    # Forecasts can start at midnight even when observations start at now.
+    observation, forecast = connection.execute(
+        "SELECT least(%s,min(target_start) FILTER (WHERE mode='observation')),"
+        "least(%s,min(target_start) FILTER (WHERE mode='forecast')) "
+        "FROM condition_result_stage",
+        [computed_at, computed_at],
+    ).fetchone()
     connection.execute(
         "CREATE TEMP TABLE condition_result_old_compare ON COMMIT DROP AS "
         "SELECT cr.spot_id,cr.activity,cr.mode,cr.target_start,"
@@ -332,11 +335,12 @@ def _create_result_old_compare(connection):
         "pongdang_data.condition_generation origin "
         "ON origin.id=cr.generation_id AND origin.result_published "
         "CROSS JOIN pongdang_data.condition_source_revision revision "
-        "WHERE revision.id=1 AND cr.target_end>"
-        "(date_trunc('day',now() AT TIME ZONE 'Asia/Seoul') "
-        "AT TIME ZONE 'Asia/Seoul') AND ("
+        "WHERE revision.id=1 AND cr.target_end>greatest("
+        "date_trunc('day',now() AT TIME ZONE 'Asia/Seoul') AT TIME ZONE 'Asia/Seoul',"
+        "CASE WHEN cr.mode='observation' THEN %s ELSE %s END) AND ("
         "origin.source_revision>=revision.invalidated_revision "
-        "OR cr.target_start<revision.invalidated_at)"
+        "OR cr.target_start<revision.invalidated_at)",
+        [observation, forecast],
     )
     connection.execute(
         "CREATE INDEX condition_result_old_compare_key ON "
@@ -350,93 +354,55 @@ def _create_result_old_compare(connection):
     connection.execute("ANALYZE condition_result_old_compare")
 
 
-def _split_result_stage(connection):
-    """Split staged intervals at every already stored readable boundary."""
+def _project_result_spans(connection, computed_at):
+    """Keep one staged payload. Only its narrow time ranges may be split."""
     connection.execute(
         "CREATE INDEX IF NOT EXISTS condition_result_stage_key_idx ON "
         "condition_result_stage(spot_id,activity,mode,target_start)"
     )
     connection.execute("ANALYZE condition_result_stage")
+    # History needs exact gaps and forecasts retain per-target boundaries.
+    # Do not propagate obsolete midnight cuts into a new live observation.
     connection.execute(
-        "CREATE TEMP TABLE condition_result_split_keys ON COMMIT DROP AS "
-        "SELECT s.spot_id,s.activity,s.mode,s.target_start "
-        "FROM condition_result_stage s WHERE EXISTS ("
-        "SELECT 1 FROM condition_result_old_compare r "
-        "WHERE r.spot_id=s.spot_id AND r.activity=s.activity "
-        "AND r.mode=s.mode AND ((r.target_start>s.target_start "
-        "AND r.target_start<s.target_end) OR "
-        "(r.target_end>s.target_start AND r.target_end<s.target_end)))"
-    )
-    connection.execute(
-        "CREATE UNIQUE INDEX ON condition_result_split_keys"
-        "(spot_id,activity,mode,target_start)"
-    )
-    columns = RESULT_COLUMNS.split(",")
-    split_values = ",".join(
-        "span.begin"
-        if column == "target_start"
-        else "span.finish"
-        if column == "target_end"
-        else f"s.{column}"
-        for column in columns
-    )
-    connection.execute(
-        "CREATE TEMP TABLE condition_result_stage_split "
-        "(LIKE pongdang_data.condition_result) ON COMMIT DROP"
-    )
-    connection.execute(
-        "INSERT INTO condition_result_stage_split (" + RESULT_COLUMNS + ") "
-        "SELECT " + split_values + " FROM condition_result_stage s "
-        "JOIN condition_result_split_keys k ON k.spot_id=s.spot_id "
-        "AND k.activity=s.activity AND k.mode=s.mode "
-        "AND k.target_start=s.target_start "
+        "CREATE TEMP TABLE condition_result_stage_compare ON COMMIT DROP AS "
+        "SELECT s.spot_id,s.activity,s.mode,s.target_start AS source_start,"
+        "span.begin AS target_start,span.finish AS target_end,s.content_digest "
+        "FROM condition_result_stage s "
         "CROSS JOIN LATERAL (SELECT boundary AS begin, "
         "lead(boundary) OVER (ORDER BY boundary) AS finish FROM ("
         "SELECT s.target_start AS boundary UNION SELECT s.target_end "
-        "UNION SELECT r.target_start FROM condition_result_old_compare r "
-        "WHERE r.spot_id=s.spot_id AND r.activity=s.activity "
-        "AND r.mode=s.mode AND r.target_start>s.target_start "
-        "AND r.target_start<s.target_end "
-        "UNION SELECT r.target_end FROM condition_result_old_compare r "
-        "WHERE r.spot_id=s.spot_id AND r.activity=s.activity "
-        "AND r.mode=s.mode AND r.target_end>s.target_start "
-        "AND r.target_end<s.target_end) boundaries) span "
-        "WHERE span.finish IS NOT NULL"
+        "UNION SELECT cut.at FROM condition_result_old_compare r "
+        "CROSS JOIN LATERAL (VALUES (r.target_start),(r.target_end)) cut(at) "
+        "WHERE r.spot_id=s.spot_id AND r.activity=s.activity AND r.mode=s.mode "
+        "AND r.target_start<s.target_end AND r.target_end>s.target_start "
+        "AND cut.at>s.target_start AND cut.at<s.target_end "
+        "AND (s.mode='forecast' OR cut.at<%s)) boundaries) span "
+        "WHERE span.finish IS NOT NULL",
+        [computed_at],
     )
-    connection.execute(
-        "DELETE FROM condition_result_stage s USING condition_result_split_keys k "
-        "WHERE k.spot_id=s.spot_id AND k.activity=s.activity "
-        "AND k.mode=s.mode AND k.target_start=s.target_start"
-    )
-    connection.execute(
-        "INSERT INTO condition_result_stage (" + RESULT_COLUMNS + ") "
-        "SELECT " + RESULT_COLUMNS + " FROM condition_result_stage_split"
-    )
-    connection.execute("DROP TABLE condition_result_stage_split")
-    connection.execute("DROP TABLE condition_result_split_keys")
-    connection.execute("ANALYZE condition_result_stage")
+    connection.execute("ANALYZE condition_result_stage_compare")
+
+
+def _result_values(start, end):
+    bounds = {"target_start": start, "target_end": end}
+    return ",".join(bounds.get(name, f"s.{name}") for name in RESULT_COLUMNS.split(","))
 
 
 def _insert_missing_result_history(connection, computed_at):
     """Fill only absent intervals today, clipped at hard invalidation boundaries."""
     now = connection.execute("SELECT clock_timestamp()").fetchone()[0]
     cutoff = now.astimezone(KST).replace(hour=0, minute=0, second=0, microsecond=0)
-    columns = RESULT_COLUMNS.split(",")
-    history_values = ",".join(
-        "candidate.begin"
-        if column == "target_start"
-        else "candidate.finish"
-        if column == "target_end"
-        else f"s.{column}"
-        for column in columns
-    )
+    history_values = _result_values("candidate.begin", "candidate.finish")
     return connection.execute(
         "INSERT INTO pongdang_data.condition_result (" + RESULT_COLUMNS + ") "
-        "SELECT " + history_values + " FROM condition_result_stage s "
+        "SELECT " + history_values + " FROM condition_result_stage_compare part "
+        "JOIN condition_result_stage s ON s.spot_id=part.spot_id "
+        "AND s.activity=part.activity AND s.mode=part.mode "
+        "AND s.target_start=part.source_start "
         "JOIN pongdang_data.condition_generation origin ON origin.id=s.generation_id "
         "CROSS JOIN pongdang_data.condition_source_revision revision "
-        "CROSS JOIN LATERAL (SELECT greatest(s.target_start,%s) AS begin,"
-        "least(s.target_end,%s,CASE WHEN origin.source_revision<"
+        "CROSS JOIN LATERAL (SELECT greatest(part.target_start,%s) AS begin,"
+        "least(part.target_end,%s,CASE WHEN origin.source_revision<"
         "revision.invalidated_revision THEN revision.invalidated_at "
         "ELSE 'infinity'::timestamptz END) AS finish) candidate "
         "WHERE revision.id=1 AND candidate.begin<candidate.finish "
@@ -479,23 +445,16 @@ def _merge_result_stage(connection, computed_at):
             "AND cg.source_revision<%s AND r.target_start>=%s",
             [invalidation[0], invalidation[1]],
         )
-    _create_result_old_compare(connection)
-    _split_result_stage(connection)
+    _create_result_old_compare(connection, computed_at)
+    _project_result_spans(connection, computed_at)
     _insert_missing_result_history(connection, computed_at)
     connection.execute(
-        "DELETE FROM condition_result_stage WHERE target_end<=%s", [computed_at]
+        "DELETE FROM condition_result_stage_compare WHERE target_end<=%s", [computed_at]
     )
     connection.execute(
-        "UPDATE condition_result_stage SET target_start=%s WHERE target_start<%s",
+        "UPDATE condition_result_stage_compare SET target_start=%s "
+        "WHERE target_start<%s",
         [computed_at, computed_at],
-    )
-    connection.execute("ANALYZE condition_result_stage")
-    # Reuse checks repeatedly probe interval keys and digests. Project the
-    # staged side once so they never revisit its wide JSON heap.
-    connection.execute(
-        "CREATE TEMP TABLE condition_result_stage_compare ON COMMIT DROP AS "
-        "SELECT spot_id,activity,mode,target_start,target_end,content_digest "
-        "FROM condition_result_stage"
     )
     connection.execute(
         "CREATE INDEX condition_result_stage_compare_lookup ON "
@@ -525,32 +484,34 @@ def _merge_result_stage(connection, computed_at):
         "CREATE UNIQUE INDEX ON condition_result_reuse"
         "(spot_id,activity,mode,target_start)"
     )
-    # A stage row need not have exactly the old boundary to be covered. Keep
-    # every reusable old JSON row and insert only the uncovered stage intervals.
+    # A new observation can straddle several old rows. Subtract the union of
+    # reusable intervals, leaving one range per connected gap. Never bridge a
+    # retained middle interval or duplicate JSON for obsolete boundaries.
     connection.execute(
         "CREATE TEMP TABLE condition_result_insert ON COMMIT DROP AS "
-        "SELECT s.spot_id,s.activity,s.mode,s.target_start "
-        "FROM condition_result_stage_compare s WHERE NOT coalesce(("
-        "SELECT range_agg(tstzrange("
-        "greatest(r.target_start,s.target_start),"
-        "least(r.target_end,s.target_end),'[)')) "
+        "SELECT s.spot_id,s.activity,s.mode,s.source_start,"
+        "lower(gap) AS target_start,upper(gap) AS target_end "
+        "FROM condition_result_stage_compare s CROSS JOIN LATERAL unnest("
+        "tstzmultirange(tstzrange(s.target_start,s.target_end,'[)')) - "
+        "coalesce((SELECT range_agg(tstzrange(r.target_start,r.target_end,'[)')) "
         "FROM condition_result_old_compare r JOIN condition_result_reuse u "
         "ON u.spot_id=r.spot_id AND u.activity=r.activity "
         "AND u.mode=r.mode AND u.target_start=r.target_start "
         "WHERE r.spot_id=s.spot_id AND r.activity=s.activity "
         "AND r.mode=s.mode AND r.content_digest=s.content_digest "
-        "AND r.target_start<s.target_end AND r.target_end>s.target_start) "
-        "@> tstzrange(s.target_start,s.target_end,'[)'),false)"
+        "AND r.target_start<s.target_end AND r.target_end>s.target_start),"
+        "'{}'::tstzmultirange)) AS gaps(gap)"
     )
     connection.execute(
         "CREATE UNIQUE INDEX ON condition_result_insert"
         "(spot_id,activity,mode,target_start)"
     )
+    connection.execute("ANALYZE condition_result_insert")
     connection.execute(
         "INSERT INTO condition_result_reuse "
-        "SELECT spot_id,activity,'forecast',target_start "
-        "FROM condition_result_unchanged"
+        "SELECT spot_id,activity,mode,target_start FROM condition_result_unchanged"
     )
+    connection.execute("ANALYZE condition_result_reuse")
     # The complete generation itself confirms every unchanged live interval.
     # Updating each result tuple just to repeat that fact creates large heap
     # and WAL churn even when all display JSON stays untouched.
@@ -575,10 +536,10 @@ def _merge_result_stage(connection, computed_at):
     )
     connection.execute(
         "INSERT INTO pongdang_data.condition_result (" + RESULT_COLUMNS + ") "
-        "SELECT s." + RESULT_COLUMNS.replace(",", ",s.") + " "
+        "SELECT " + _result_values("i.target_start", "i.target_end") + " "
         "FROM condition_result_stage s JOIN condition_result_insert i "
         "ON i.spot_id=s.spot_id AND i.activity=s.activity "
-        "AND i.mode=s.mode AND i.target_start=s.target_start"
+        "AND i.mode=s.mode AND i.source_start=s.target_start"
     )
     connection.execute("DROP TABLE condition_result_insert")
     connection.execute("DROP TABLE condition_result_reuse")
@@ -703,9 +664,10 @@ def _copy_legacy_result_stage(connection, generation_id, *, before=None):
 def _backfill_result_stage_history(connection, computed_at):
     """Insert only missing retained history; never alter current or future rows."""
     connection.execute("SET LOCAL statement_timeout = 120000")
-    _create_result_old_compare(connection)
-    _split_result_stage(connection)
+    _create_result_old_compare(connection, computed_at)
+    _project_result_spans(connection, computed_at)
     inserted = _insert_missing_result_history(connection, computed_at)
+    connection.execute("DROP TABLE condition_result_stage_compare")
     connection.execute("DROP TABLE condition_result_old_compare")
     connection.execute("SET LOCAL statement_timeout = 10000")
     return inserted
@@ -824,12 +786,12 @@ def publish_conditions(settings, *, records, computed_at, source_revision):
         # Materialize only one small batch before opening COPY: Python scoring
         # must not consume the database statement timeout while COPY is open.
         for batch in batched(records, 500, strict=False):
-            retained = list(retention.records(batch))
+            retained = list(retention.records(batch, computed_at=computed_at))
             _copy_result_batch(
                 c,
                 retained,
                 generation[0],
-                forecast_digests=retention.forecast_digests,
+                interval_digests=retention.interval_digests,
                 computed_at=computed_at,
             )
             count += len(retained)
