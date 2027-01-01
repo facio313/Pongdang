@@ -5,7 +5,7 @@ from math import ceil
 from time import monotonic
 from zoneinfo import ZoneInfo
 
-from app.ingestion.jobs import Job
+from app.ingestion.jobs import COLLECTION_INTERVAL_SECONDS, Job
 
 KST = ZoneInfo("Asia/Seoul")
 
@@ -82,7 +82,7 @@ def feature_jobs(settings):
             inserted=0,
             state="succeeded",
             error="",
-            next_run_seconds=30 if pending else 3600,
+            next_run_seconds=30 if pending else COLLECTION_INTERVAL_SECONDS,
         )
 
     return [

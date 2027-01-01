@@ -105,20 +105,23 @@ def migrate_conditions(connection):
         )
 
 
-def _lock_result_migration(connection):
+def _lock_result_migration(connection, *, results_only=False):
     """Wait for legacy publishers without blocking readers behind a DDL wait."""
     # Start the outer transaction so each failed attempt rolls back a savepoint,
     # releasing even the table locks acquired before a later table was busy.
+    tables = (
+        "pongdang_data.condition_result"
+        if results_only
+        else "pongdang_data.condition_generation, "
+        "pongdang_data.condition_source_revision, pongdang_data.condition_snapshot"
+    )
     connection.execute("SELECT 1")
     deadline = monotonic() + 600
     while True:
         try:
             with connection.transaction():
                 connection.execute(
-                    "LOCK TABLE pongdang_data.condition_generation, "
-                    "pongdang_data.condition_source_revision, "
-                    "pongdang_data.condition_snapshot "
-                    "IN ACCESS EXCLUSIVE MODE NOWAIT"
+                    f"LOCK TABLE {tables} IN ACCESS EXCLUSIVE MODE NOWAIT"
                 )
             return
         except errors.LockNotAvailable:
@@ -252,15 +255,48 @@ def _create_result_stage(connection):
         "ON COMMIT DROP"
     )
     connection.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS condition_result_detail_patch ("
+        "spot_id bigint, activity text, mode text, target_start timestamptz, "
+        "target_end timestamptz, prior_digest bytea, generation_id bigint, "
+        "content_digest bytea, evidence_at timestamptz, evidence_as_of timestamptz, "
+        "changes jsonb) ON COMMIT DROP"
+    )
+    connection.execute(
         "CREATE TEMP TABLE condition_result_stage "
         "(LIKE pongdang_data.condition_result) ON COMMIT DROP"
     )
 
 
+def _detail_changes(previous, payload, detail, water, expires_at):
+    """Only patch supplementary evidence when every stored summary field agrees."""
+    retained_at = payload["retained_at"]
+    if isinstance(retained_at, str):
+        retained_at = datetime.fromisoformat(retained_at)
+    if (
+        previous["retained_at"] != retained_at
+        or previous["expires_at"] != expires_at
+        or previous["water_temperature"] != water
+        or any(
+            previous[key] != payload[key]
+            for key in (
+                "place_name",
+                "support_status",
+                "safety_status",
+                "retained",
+                "condition_score",
+            )
+        )
+        or previous["detail"].keys() != detail.keys()
+    ):
+        return None
+    return {k: v for k, v in detail.items() if previous["detail"][k] != v}
+
+
 def _copy_result_batch(
-    connection, records, generation_id, *, interval_digests=None, computed_at=None
+    connection, records, generation_id, *, intervals=None, computed_at=None
 ):
     unchanged = []
+    patches = []
     with (
         connection.cursor() as cursor,
         cursor.copy(
@@ -274,15 +310,44 @@ def _copy_result_batch(
             digest = content_digest(payload)
             # Only skip an exact match for the entire remaining interval.
             # Keep the original start for a row that also carries past history.
-            if interval_digests and record["target_start"] >= computed_at:
+            previous = None
+            if intervals and record["target_start"] >= computed_at:
                 key = (record["spot_id"], record["activity"], record["mode"])
-                previous = interval_digests.get(
+                previous = intervals.get(
                     (*key, record["target_start"], record["target_end"])
                 )
-                if previous and previous[1] == digest:
-                    unchanged.append((*key, previous[0]))
+                if previous and previous["content_digest"] == digest:
+                    unchanged.append((*key, previous["target_start"]))
                     continue
             water, expires_at = summary_fields(payload)
+            detail = detail_fields(payload)
+            # A new short-range forecast can change the stale context of many
+            # later slots. Preserve the new evidence without copying the score
+            # or replacing its row. Never patch a row that also covers history.
+            if (
+                previous
+                and record["mode"] == "forecast"
+                and previous["target_start"] == record["target_start"]
+                and (
+                    changes := _detail_changes(
+                        previous, payload, detail, water, expires_at
+                    )
+                )
+            ):
+                patches.append(
+                    (
+                        *key,
+                        record["target_start"],
+                        record["target_end"],
+                        previous["content_digest"],
+                        generation_id,
+                        digest,
+                        payload["at"],
+                        payload["as_of"],
+                        Jsonb(changes, dumps=_payload_json),
+                    )
+                )
+                continue
             copy.write_row(
                 (
                     generation_id,
@@ -302,7 +367,7 @@ def _copy_result_batch(
                     payload["retained_at"],
                     Jsonb(water, dumps=_payload_json),
                     expires_at,
-                    Jsonb(detail_fields(payload), dumps=_payload_json),
+                    Jsonb(detail, dumps=_payload_json),
                 )
             )
 
@@ -313,6 +378,13 @@ def _copy_result_batch(
         ):
             for key in unchanged:
                 copy.write_row(key)
+    if patches:
+        with (
+            connection.cursor() as cursor,
+            cursor.copy("COPY condition_result_detail_patch FROM STDIN") as copy,
+        ):
+            for patch in patches:
+                copy.write_row(patch)
 
 
 def _create_result_old_compare(connection, computed_at):
@@ -460,6 +532,59 @@ def _plan_result_changes(connection, computed_at):
     connection.execute("ANALYZE condition_result_reuse")
 
 
+def _apply_place_revocations(connection, published_revision):
+    if not connection.execute(
+        "SELECT 1 FROM pongdang_data.condition_place_revocation "
+        "WHERE revision>%s LIMIT 1",
+        [published_revision],
+    ).fetchone():
+        return
+    # Close history at the first unprocessed correction even when a second
+    # edit arrived before this publication.
+    connection.execute(
+        "UPDATE pongdang_data.condition_result r SET target_end=p.invalidated_at "
+        "FROM pongdang_data.condition_place_revocation p, "
+        "pongdang_data.condition_generation g WHERE p.revision>%s "
+        "AND r.spot_id=p.spot_id AND g.id=r.generation_id "
+        "AND g.source_revision<p.revision AND r.target_start<p.invalidated_at "
+        "AND r.target_end>p.invalidated_at",
+        [published_revision],
+    )
+    connection.execute(
+        "DELETE FROM pongdang_data.condition_result r "
+        "USING pongdang_data.condition_place_revocation p, "
+        "pongdang_data.condition_generation g WHERE p.revision>%s "
+        "AND r.spot_id=p.spot_id AND g.id=r.generation_id "
+        "AND g.source_revision<p.revision AND r.target_start>=p.invalidated_at",
+        [published_revision],
+    )
+
+
+def _apply_detail_changes(connection):
+    """Protect patched intervals from the subsequent replacement pass."""
+    count = connection.execute(
+        "SELECT count(*) FROM condition_result_detail_patch"
+    ).fetchone()[0]
+    if not count:
+        return
+    connection.execute("ANALYZE condition_result_detail_patch")
+    changed = connection.execute(
+        "WITH patched AS (UPDATE pongdang_data.condition_result r "
+        "SET generation_id=p.generation_id,content_digest=p.content_digest,"
+        "evidence_at=p.evidence_at,evidence_as_of=p.evidence_as_of,"
+        "detail=r.detail || p.changes FROM condition_result_detail_patch p "
+        "WHERE r.spot_id=p.spot_id AND r.activity=p.activity AND r.mode=p.mode "
+        "AND r.target_start=p.target_start AND r.target_end=p.target_end "
+        "AND r.content_digest=p.prior_digest "
+        "RETURNING r.spot_id,r.activity,r.mode,r.target_start) "
+        "INSERT INTO condition_result_reuse(spot_id,activity,mode,target_start) "
+        "SELECT * FROM patched"
+    ).rowcount
+    if changed != count:
+        raise ConditionInputsChanged
+    connection.execute("ANALYZE condition_result_reuse")
+
+
 def _merge_result_stage(connection, computed_at):
     """Freeze elapsed intervals and only replace changed live result segments."""
     # A 100k-row future window is larger than the ordinary 10-second SQL limit.
@@ -470,9 +595,13 @@ def _merge_result_stage(connection, computed_at):
     # infinity, and the value is only passed back to SQL comparisons below.
     invalidation = connection.execute(
         "SELECT invalidated_revision,invalidated_at::text FROM "
-        "pongdang_data.condition_source_revision WHERE id=1"
+        "pongdang_data.condition_source_revision r WHERE id=1 "
+        "AND invalidated_revision>0 AND NOT EXISTS (SELECT 1 FROM "
+        "pongdang_data.condition_generation g WHERE g.result_published "
+        "AND g.model_version=%s AND g.source_revision>=r.invalidated_revision)",
+        [MODEL_VERSION],
     ).fetchone()
-    if invalidation[0] > 0 and invalidation[1] is not None:
+    if invalidation and invalidation[1] is not None:
         # A hard correction only preserves intervals before the correction.
         # In particular, the time between correction and this publication is
         # unavailable, including for historical observation requests.
@@ -509,6 +638,7 @@ def _merge_result_stage(connection, computed_at):
     reused = connection.execute(
         "SELECT count(*) FROM condition_result_reuse"
     ).fetchone()[0]
+    _apply_detail_changes(connection)
     connection.execute(
         "UPDATE pongdang_data.condition_result r SET target_end=%s "
         "WHERE r.target_start<%s AND r.target_end>%s "
@@ -782,26 +912,14 @@ def publish_conditions(settings, *, records, computed_at, source_revision):
                 c,
                 retained,
                 generation[0],
-                interval_digests=retention.interval_digests,
+                intervals=retention.intervals,
                 computed_at=computed_at,
             )
             count += len(retained)
-        # Close corrected places before reuse comparison. Keep history up to
-        # the first correction, even if a second edit arrived before publication.
-        c.execute(
-            "UPDATE pongdang_data.condition_result r SET target_end=p.invalidated_at "
-            "FROM pongdang_data.condition_place_revocation p, "
-            "pongdang_data.condition_generation g WHERE r.spot_id=p.spot_id "
-            "AND g.id=r.generation_id AND g.source_revision<p.revision "
-            "AND r.target_start<p.invalidated_at AND r.target_end>p.invalidated_at"
-        )
-        c.execute(
-            "DELETE FROM pongdang_data.condition_result r "
-            "USING pongdang_data.condition_place_revocation p, "
-            "pongdang_data.condition_generation g WHERE r.spot_id=p.spot_id "
-            "AND g.id=r.generation_id AND g.source_revision<p.revision "
-            "AND r.target_start>=p.invalidated_at"
-        )
+        # A completed publication applied its revocations atomically. Preserve
+        # the revocation records for historical reads, but only revisit newer
+        # corrections. A hard invalidation can leave no usable predecessor.
+        _apply_place_revocations(c, previous[1] if previous else -1)
         reused = _merge_result_stage(c, computed_at)
         _prune_result_history(c)
         c.execute(

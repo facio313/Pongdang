@@ -17,7 +17,7 @@ from app.water_index.condition_invalidation import migrate_condition_invalidatio
 from app.water_index.migrations import migrate_water_index
 
 SCHEMA = "pongdang_data"
-VERSION = 23
+VERSION = 24
 TYPES = {
     "text": "text",
     "number": "double precision",
@@ -204,6 +204,9 @@ def initialize(settings: Settings) -> bool:
             if row in {(21,), (22,)}:
                 migrate_place_revocations(connection)
                 return True
+            if row == (23,):
+                migrate_condition_references(connection)
+                return True
             if row != (VERSION,):
                 raise ValueError("Unrecognized Pongdang schema version")
             return False
@@ -329,6 +332,15 @@ def migrate_place_revocations(connection):
     )
     install_condition_invalidation(connection)
     connection.execute("UPDATE pongdang_data.schema_version SET version=23 WHERE id=1")
+    migrate_condition_references(connection)
+
+
+def migrate_condition_references(connection):
+    """Add source reference caches without rewriting existing results."""
+    from app.ingestion.retention import migrate_result_references
+
+    migrate_result_references(connection)
+    connection.execute("UPDATE pongdang_data.schema_version SET version=24 WHERE id=1")
 
 
 def migrate_windy_thumbnails(connection):

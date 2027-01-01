@@ -131,8 +131,8 @@ def test_unknown_request_and_db_errors_are_sanitized(monkeypatch):
     assert response.json() == {"detail": "REFRESH_UNAVAILABLE"}
 
 
-def test_external_schedule_has_ten_minute_floor_without_changing_internal_pulses():
-    assert scheduled_interval(Job("external", 300, fetch=lambda: None)) == 600
+def test_external_schedule_has_twelve_hour_floor_without_changing_internal_pulses():
+    assert scheduled_interval(Job("external", 300, fetch=lambda: None)) == 43200
     assert scheduled_interval(Job("catalog", 86400, fetch=lambda: None)) == 86400
-    assert scheduled_interval(Job("photos", 300, external_collection=True)) == 600
+    assert scheduled_interval(Job("photos", 300, external_collection=True)) == 43200
     assert scheduled_interval(Job("internal", 60, process=lambda: None)) == 60

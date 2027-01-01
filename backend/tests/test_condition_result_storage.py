@@ -415,6 +415,97 @@ def test_only_changed_future_interval_rewrites_detail(database, monkeypatch):
     ]
 
 
+def test_expired_context_refresh_keeps_forecast_score_and_updates_evidence(
+    database, monkeypatch
+):
+    from test_condition_producer_integration import inputs
+
+    from app.water_index import condition_storage
+
+    first = datetime.now(UTC) - timedelta(minutes=5)
+    target = first + timedelta(days=2)
+    store_batch(
+        database,
+        source(
+            mode="forecast",
+            observed_at=target,
+            issued_at=first - timedelta(hours=1),
+            fetched_at=first - timedelta(minutes=1),
+            valid_until=target + timedelta(hours=1),
+        ),
+    )
+    _, spot = station(database)
+    q = ConditionQuery(spot_id=spot, activity="swim", mode="forecast", at=target)
+    loaded, _, _ = inputs(database, first)
+    place = next(p for p in loaded.places if p["id"] == spot)
+    base = loaded.envelope(place, q, target, first).model_dump(mode="json")
+    assert base["condition_score"]["score"] is not None
+    with connect(database) as c:
+        revision = projection_revision(c)
+    writes = []
+    merge = condition_storage._merge_result_stage
+
+    def observe(c, at):
+        reused = merge(c, at)
+        writes.append(
+            c.execute(
+                "SELECT n_tup_ins,n_tup_upd,n_tup_del FROM pg_stat_xact_user_tables "
+                "WHERE relid='pongdang_data.condition_result'::regclass"
+            ).fetchone()
+        )
+        return reused
+
+    monkeypatch.setattr(condition_storage, "_merge_result_stage", observe)
+    for step, snapshot in enumerate((101, 102, 102)):
+        now = first + timedelta(minutes=step)
+        metric = base["metrics"][0]
+        evidence = {
+            **metric["evidence"][0],
+            "provider": "kma_ultra_forecast",
+            "snapshot_id": snapshot,
+            "observed_at": first.isoformat(),
+            "valid_from": first.isoformat(),
+            "valid_until": (first + timedelta(hours=2)).isoformat(),
+        }
+        context = {
+            **metric,
+            "relation": "containing_forecast_grid",
+            "station_id": 991,
+            "status": "stale",
+            "value": None,
+            "reason_codes": ["measurement_expired"],
+            "evidence": [evidence],
+        }
+        record = dict(
+            spot_id=spot,
+            activity="swim",
+            mode="forecast",
+            target_start=target,
+            target_end=target + timedelta(hours=1),
+            payload={**base, "as_of": now.isoformat(), "context_metrics": [context]},
+        )
+        assert (
+            publish_conditions(
+                database, records=[record], computed_at=now, source_revision=revision
+            )
+            == 1
+        )
+        shown = asyncio.run(read_condition_set(DataReader(database), [q]))[0]
+        summary = asyncio.run(read_condition_summaries(DataReader(database), [q]))[0]
+        assert shown.context_metrics[0].evidence[0].snapshot_id == snapshot
+        assert shown.context_metrics[0].status == "stale"
+        assert shown.condition_score.model_dump(mode="json") == base["condition_score"]
+        assert summary.condition_score == shown.condition_score
+        with connect(database) as c:
+            assert (
+                snapshot
+                in c.execute(
+                    "SELECT source_snapshot_ids FROM pongdang_data.condition_result"
+                ).fetchone()[0]
+            )
+    assert writes == [(1, 0, 0), (0, 1, 0), (0, 0, 0)]
+
+
 def test_hard_invalidation_gap_and_two_publications_never_revive_old_score(database):
     store_batch(database, source())
     _, spot = station(database)

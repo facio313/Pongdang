@@ -177,10 +177,10 @@ class RetainedPublication:
         self.current = current
         self.observation_key = None
         self.observation = None
-        self.interval_digests = {}
+        self.intervals = {}
 
     def records(self, batch, *, computed_at=None):
-        self.interval_digests.clear()
+        self.intervals.clear()
         old = defaultdict(list)
         if self.previous:
             keys = {}
@@ -262,10 +262,9 @@ class RetainedPublication:
                         start,
                         row["target_end"],
                     )
-                    self.interval_digests[key] = (
-                        row["target_start"],
-                        row["content_digest"],
-                    )
+                    # Keep the already fetched row for this batch only. Its
+                    # original detail excludes the fallback projection below.
+                    self.intervals[key] = row
                 row["payload"] = result_payload(row)
                 if not row["payload"].get("projection"):
                     row["payload"]["projection"] = dict(

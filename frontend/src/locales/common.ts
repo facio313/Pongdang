@@ -66,6 +66,7 @@ export const commonMessages: Record<string, MessageTranslations> = {
   "사이드 메뉴 항목": ["Side menu items", "侧边菜单项目", "サイドメニュー項目"],
   "새로고침": ["Refresh", "刷新", "更新"],
   "데이터 새로고침": ["Refresh data", "刷新数据", "データ更新"],
+  "서버 사양을 고려해 자동 수집 간격을 12시간으로 늘렸습니다.": ["Due to server capacity limits, we now collect data automatically every 12 hours.", "受服务器性能限制，自动采集数据的间隔已延长至12小时。", "サーバーの処理能力を考慮し、データの自動収集間隔を12時間に延長しました。"],
   "이전 관측": ["Previous observation", "历史观测", "前回の観測"],
   "이전 결과 · {at} 기준 · 새 자료 대기": ["Previous result · As of {at} · Awaiting new data", "历史结果 · 基准时间 {at} · 等待新数据", "前回の結果 · {at} 時点 · 新データ待ち"],
   "데이터 갱신 중…": ["Updating data…", "正在更新数据…", "データ更新中…"],

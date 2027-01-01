@@ -317,7 +317,7 @@ function BeachCard({ place }: { place: Place & { temperature: TemperatureReading
   );
 }
 
-export function HomeDesktop() {
+export function HomeDesktop({ footerNote }: { footerNote: string | null }) {
   const { now, place, places, conditions, baseline, best, recommendation, displayName, selectionMessage, placeSettled, placeRequired } =
     useProductData("best");
   const quality = settledWithoutPlace(
@@ -692,10 +692,7 @@ export function HomeDesktop() {
         </p>
       </LabelRow>
 
-      {/* 시간대별 예보와 코스는 이제 연동됐으므로 목록에서 뺐습니다. 남은
-          것만 적습니다 -- 다 고친 뒤에도 미연동이라고 적어 두면 그것도
-          거짓말입니다. */}
-      <FootNote note={null} />
+      <FootNote note={footerNote} />
     </DesktopShell>
   );
 }

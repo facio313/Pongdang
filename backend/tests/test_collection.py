@@ -187,7 +187,7 @@ def test_due_schedule_failure_backoff_does_not_touch_observations(db):
             "extract(epoch from next_run_at-finished_at) "
             "FROM pongdang_data.collection_job"
         ).fetchone()
-        assert (state, failures, success, delay) == ("failed", 1, last_success, 1200)
+        assert (state, failures, success, delay) == ("failed", 1, last_success, 43200)
         assert c.execute(
             "SELECT count(*) FROM pongdang_data.conditions_ingestionrun "
             "WHERE status='failed'"

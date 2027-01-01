@@ -3,7 +3,6 @@
 import argparse
 import signal
 import threading
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 
@@ -13,8 +12,14 @@ from psycopg.types.json import Jsonb
 from app.config import Settings
 from app.ingestion.errors import SourceScopeTooLargeError
 from app.ingestion.http import ProviderError
-from app.ingestion.jobs import scheduled_interval
+from app.ingestion.jobs import (
+    COLLECTION_INTERVAL_SECONDS,
+    external_job,
+    failure_backoff,
+    scheduled_interval,
+)
 from app.ingestion.storage import store_batch
+from app.refresh.service import DYNAMIC_JOBS
 from app.schema import connect
 from app.water_index.condition_storage import ConditionInputsChanged
 
@@ -33,7 +38,6 @@ def registered_jobs(settings):
     from app.ingestion.weather import weather_jobs
     from app.place_details.collector import place_detail_jobs
     from app.place_translations.collector import translation_jobs
-    from app.refresh.service import DYNAMIC_JOBS
 
     external_jobs = (
         weather_jobs(settings)
@@ -46,24 +50,11 @@ def registered_jobs(settings):
         + water_tour_extra_jobs(settings)
         + administrative_jobs(settings)
     )
-    sources = [
-        replace(
-            job,
-            interval_seconds=scheduled_interval(job),
-            external_collection=True,
-        )
-        for job in external_jobs
-    ]
+    sources = [external_job(job) for job in external_jobs]
     # Live-camera checks also contact providers. Internal projections and
     # heartbeat/notification scheduling retain their separate semantics.
     features = [
-        replace(
-            job,
-            interval_seconds=max(600, job.interval_seconds),
-            external_collection=True,
-        )
-        if job.name == "livecam_checks"
-        else job
+        external_job(job) if job.name == "livecam_checks" else job
         for job in feature_jobs(settings)
     ]
     # Publish product conditions immediately after collecting their inputs.
@@ -73,11 +64,7 @@ def registered_jobs(settings):
     jobs += [job for job in features if job.name == "condition_projection"]
     jobs += [job for job in features if job.name != "condition_projection"]
     jobs += [job for job in sources if job.name not in DYNAMIC_JOBS] + [
-        replace(
-            job,
-            interval_seconds=max(600, job.interval_seconds),
-            external_collection=True,
-        )
+        external_job(job)
         for job in place_detail_jobs(settings) + attachment_jobs(settings)
     ]
     return jobs + translation_jobs(settings)
@@ -97,7 +84,31 @@ def heartbeat(settings, state="running", tasks=None):
 
 def synchronize_jobs(settings, jobs):
     with connect(settings) as c:
+        # Even a conditional ON CONFLICT update locks the existing row. Read
+        # the schedules once so routine polls can leave unchanged rows alone.
+        saved = {
+            name: fields
+            for name, *fields in c.execute(
+                "SELECT task_name,interval_seconds,state,last_error,"
+                "next_run_at-finished_at FROM pongdang_data.collection_job "
+                "WHERE task_name=ANY(%s)",
+                [[job.name for job in jobs]],
+            )
+        }
         for job in jobs:
+            # Old failures and partial catalogue pages can have short deadlines
+            # even if the job's nominal daily interval has not changed.
+            minimum = COLLECTION_INTERVAL_SECONDS if job.collects_external else 0
+            interval = scheduled_interval(job)
+            if job.name in saved:
+                old_interval, state, error, delay = saved[job.name]
+                if (
+                    old_interval == interval
+                    and (state != "disabled") == job.enabled
+                    and (job.enabled or error == job.disabled_reason)
+                    and (delay is None or delay >= timedelta(seconds=minimum))
+                ):
+                    continue
             c.execute(
                 "INSERT INTO pongdang_data.collection_job "
                 "(task_name,state,interval_seconds,next_run_at,consecutive_failures,"
@@ -105,7 +116,8 @@ def synchronize_jobs(settings, jobs):
                 "VALUES (%s,%s,%s,now(),0,%s,0,0) "
                 "ON CONFLICT(task_name) DO UPDATE SET "
                 "interval_seconds=EXCLUDED.interval_seconds,"
-                "next_run_at=CASE WHEN collection_job.consecutive_failures=0 "
+                "next_run_at=GREATEST(collection_job.finished_at+%s*interval "
+                "'1 second',CASE WHEN collection_job.consecutive_failures=0 "
                 "AND collection_job.finished_at IS NOT NULL "
                 "AND EXCLUDED.interval_seconds>collection_job.interval_seconds "
                 "THEN GREATEST(collection_job.next_run_at,"
@@ -115,7 +127,7 @@ def synchronize_jobs(settings, jobs):
                 "AND EXCLUDED.interval_seconds<collection_job.interval_seconds "
                 "THEN LEAST(collection_job.next_run_at,"
                 "collection_job.finished_at+EXCLUDED.interval_seconds*interval "
-                "'1 second') ELSE collection_job.next_run_at END,"
+                "'1 second') ELSE collection_job.next_run_at END),"
                 "state=CASE WHEN EXCLUDED.state='disabled' THEN 'disabled' "
                 "WHEN collection_job.state='disabled' THEN 'pending' "
                 "ELSE collection_job.state END,last_error=CASE WHEN "
@@ -124,8 +136,9 @@ def synchronize_jobs(settings, jobs):
                 [
                     job.name,
                     "pending" if job.enabled else "disabled",
-                    scheduled_interval(job),
+                    interval,
                     "" if job.enabled else job.disabled_reason,
+                    minimum,
                 ],
             )
 
@@ -187,7 +200,20 @@ def run_due(
                             )
                         )
                         continue
-                    if row[1] and row[0] and row[0] > datetime.now(UTC):
+                    retry_at = row[0]
+                    # Only the automatic minimum may be bypassed. A longer
+                    # persisted provider deadline still governs manual retries.
+                    if (
+                        row[1]
+                        and row[4]
+                        and job.collects_external
+                        and retry_at
+                        == row[4] + timedelta(seconds=COLLECTION_INTERVAL_SECONDS)
+                    ):
+                        retry_at = row[4] + timedelta(
+                            seconds=failure_backoff(job, row[1])
+                        )
+                    if row[1] and retry_at and retry_at > datetime.now(UTC):
                         # Manual refresh never cancels provider failure backoff.
                         with connect(settings) as c:
                             finish_task(
@@ -208,10 +234,14 @@ def run_due(
                         continue
                     from app.water_index.condition_storage import projection_urgent
 
-                    # Routine source changes and the KST day rollover coalesce
-                    # behind the durable interval. Only the absence of any
-                    # published result or a hard revocation bypasses it.
-                    if not projection_urgent(guard):
+                    # A recent idle projection check must not delay publication
+                    # after collection. The producer skips unchanged revisions.
+                    collected = any(
+                        item["job"] in DYNAMIC_JOBS
+                        and item["state"] in {"succeeded", "partial"}
+                        for item in outcomes
+                    )
+                    if not collected and not projection_urgent(guard):
                         continue
                 started = datetime.now(UTC)
                 with connect(settings) as c:
@@ -283,15 +313,15 @@ def run_due(
                     30
                     if error == "CONDITION_INPUT_CHANGED"
                     and job.name == "condition_projection"
-                    else min(86400, scheduled_interval(job) * 2 ** min(failures, 6))
+                    else failure_backoff(job, failures)
                     if failures
                     else next_run_seconds
                     if next_run_seconds is not None
                     and state in {"succeeded", "partial"}
                     else scheduled_interval(job)
                 )
-                if job.external_collection or job.fetch is not None:
-                    delay = max(600, delay)
+                if job.collects_external:
+                    delay = max(COLLECTION_INTERVAL_SECONDS, delay)
                 next_run = finished + timedelta(seconds=delay)
                 with connect(settings) as c:
                     c.execute(

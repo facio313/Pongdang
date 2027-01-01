@@ -14,7 +14,7 @@ from app.ingestion import retention, worker
 from app.ingestion.jobs import Job
 from app.ingestion.models import Value
 from app.ingestion.storage import store_batch
-from app.schema import connect
+from app.schema import connect, initialize
 from app.water_index.condition_producer import produce_conditions
 from app.water_index.retention import retention_window
 
@@ -548,7 +548,87 @@ def test_condition_reference_scan_crosses_empty_and_duplicate_pages(database):
             "FROM g CROSS JOIN generate_series(1,257) n",
             [spot, Jsonb({"metrics": [{"evidence": [{"metric_id": metric}]}]})],
         )
+        assert c.execute(
+            "SELECT source_snapshot_ids,source_metric_ids "
+            "FROM pongdang_data.condition_result ORDER BY target_start DESC LIMIT 2"
+        ).fetchall() == [([], [metric]), ([], [])]
     assert retention.prune_source_history(database)["deleted"] > 0
     remaining = saved(database)
     assert protected in remaining
     assert obsolete not in remaining
+
+
+def test_v23_rows_and_new_references_are_protected_together(database):
+    now = datetime.now(UTC)
+    legacy, _ = put(database, "legacy", now - timedelta(days=80))
+    cached, _ = put(database, "cached", now - timedelta(days=90))
+    metric_only, metric = put(database, "metric-only", now - timedelta(days=100))
+    obsolete, _ = put(database, "obsolete", now - timedelta(days=110))
+    put(database, "current", now - timedelta(minutes=1))
+    assert produce_conditions(database) > 1
+    with connect(database) as c:
+        c.execute(
+            "DROP TRIGGER condition_result_references ON pongdang_data.condition_result"
+        )
+        c.execute("DROP FUNCTION pongdang_data.cache_result_references()")
+        c.execute(
+            "ALTER TABLE pongdang_data.condition_result "
+            "DROP COLUMN source_snapshot_ids,DROP COLUMN source_metric_ids"
+        )
+        c.execute("UPDATE pongdang_data.schema_version SET version=23")
+        c.execute(
+            "UPDATE pongdang_data.condition_result SET detail=%s",
+            [Jsonb({"nested": [{"snapshot_id": legacy}]})],
+        )
+        before = c.execute(
+            "SELECT pg_relation_filenode('pongdang_data.condition_result'), "
+            "count(*) FROM pongdang_data.condition_result"
+        ).fetchone()
+    assert initialize(database)
+    assert not initialize(database)
+    with connect(database) as c:
+        assert (
+            c.execute(
+                "SELECT pg_relation_filenode('pongdang_data.condition_result'), "
+                "count(*) FROM pongdang_data.condition_result "
+                "WHERE source_snapshot_ids IS NULL AND source_metric_ids IS NULL"
+            ).fetchone()
+            == before
+        )
+        changed = c.execute(
+            "UPDATE pongdang_data.condition_result SET detail=%s "
+            "WHERE ctid=(SELECT ctid FROM pongdang_data.condition_result LIMIT 1) "
+            "RETURNING source_snapshot_ids,source_metric_ids",
+            [
+                Jsonb(
+                    {
+                        "nested": [
+                            {"snapshot_id": cached, "metric_id": None},
+                            {
+                                "metrics": [
+                                    {"snapshot_id": cached},
+                                    {"metric_id": metric},
+                                ]
+                            },
+                        ]
+                    }
+                )
+            ],
+        ).fetchone()
+        assert changed == ([cached], [metric])
+    # A rolled-back edit must not retire the cached references.
+    with connect(database) as c:
+        c.execute("UPDATE pongdang_data.condition_result SET detail='{}'")
+        c.rollback()
+    retention.prune_source_history(database)
+    assert {legacy, cached, metric_only} <= saved(database)
+    assert obsolete not in saved(database)
+    with connect(database) as c:
+        c.execute(
+            "UPDATE pongdang_data.condition_result SET detail='{}' "
+            "WHERE source_snapshot_ids IS NOT NULL"
+        )
+    retention.prune_source_history(database)
+    remaining = saved(database)
+    assert legacy in remaining
+    assert not {cached, metric_only} & remaining

@@ -6,7 +6,7 @@ from time import monotonic
 from psycopg import errors, sql
 
 from app.schema import connect
-from app.water_index.condition_storage import RESULT_LOCK
+from app.water_index.condition_storage import RESULT_LOCK, _lock_result_migration
 from app.water_index.retention import retention_window
 
 LOCKS = (
@@ -54,6 +54,40 @@ def migrate_source_retention(connection):
         "CREATE OR REPLACE TRIGGER forecast_revision_immutable "
         "BEFORE UPDATE OR DELETE ON pongdang_data.forecast_revision "
         "FOR EACH ROW EXECUTE FUNCTION pongdang_data.forecast_retention_guard()"
+    )
+
+
+def migrate_result_references(connection):
+    """Index evidence at publication, including direct SQL and older publishers."""
+    _lock_result_migration(connection, results_only=True)
+    # NULL marks legacy rows. Empty arrays mean the detail was checked and had
+    # no references. Avoid an upgrade-time scan or rewrite of retained history.
+    connection.execute(
+        "ALTER TABLE pongdang_data.condition_result "
+        "ADD COLUMN IF NOT EXISTS source_snapshot_ids bigint[], "
+        "ADD COLUMN IF NOT EXISTS source_metric_ids bigint[]"
+    )
+    connection.execute("""
+        CREATE OR REPLACE FUNCTION pongdang_data.cache_result_references()
+        RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+            NEW.source_snapshot_ids := ARRAY(
+                SELECT DISTINCT id::bigint FROM jsonb_array_elements_text(
+                    jsonb_path_query_array(NEW.detail,'$.**.snapshot_id')
+                ) id WHERE id IS NOT NULL
+            );
+            NEW.source_metric_ids := ARRAY(
+                SELECT DISTINCT id::bigint FROM jsonb_array_elements_text(
+                    jsonb_path_query_array(NEW.detail,'$.**.metric_id')
+                ) id WHERE id IS NOT NULL
+            );
+            RETURN NEW;
+        END $$
+    """)
+    connection.execute(
+        "CREATE OR REPLACE TRIGGER condition_result_references "
+        "BEFORE INSERT OR UPDATE OF detail,source_snapshot_ids,source_metric_ids "
+        "ON pongdang_data.condition_result FOR EACH ROW "
+        "EXECUTE FUNCTION pongdang_data.cache_result_references()"
     )
 
 
@@ -106,6 +140,12 @@ def _keep_references(connection):
         ("notification_evaluation", "payload", ("id",)),
     ):
         # InputDTO also permits a metric reference without a snapshot ID.
+        cached = (
+            "UNION SELECT false,unnest(source_snapshot_ids) FROM page "
+            "UNION SELECT true,unnest(source_metric_ids) FROM page "
+            if table == "condition_result"
+            else ""
+        )
         _scan_references(
             connection,
             table,
@@ -117,7 +157,7 @@ def _keep_references(connection):
             "CROSS JOIN LATERAL (VALUES "
             "(false,(ref->>'snapshot_id')::bigint),"
             "(true,(ref->>'metric_id')::bigint)) v(metric,id) "
-            "WHERE v.id IS NOT NULL ON CONFLICT DO NOTHING",
+            f"WHERE v.id IS NOT NULL {cached}ON CONFLICT DO NOTHING",
         )
     connection.execute(
         "INSERT INTO source_retention_keep "
@@ -147,22 +187,30 @@ def _scan_references(connection, table, column, keys, insert):
         sql.SQL("{} DESC").format(sql.Identifier(key)) for key in keys
     )
     placeholders = sql.SQL(",").join(sql.Placeholder() for _ in keys)
-    # Some condition details contain hundreds of nested source entries. Read
-    # a smaller page and advance by its last *input* key, even if every ID was
-    # already seen. A failed statement aborts cleanup before any source deletion.
-    size = 128 if table == "condition_result" else 500
+    fields = sql.SQL("{} AS payload").format(sql.Identifier(column))
+    size = 500
+    if table == "condition_result":
+        # Never fetch the large out-of-line JSON for a cached row. Mixed pages
+        # after an upgrade still protect the legacy evidence in the same pass.
+        fields = sql.SQL(
+            "source_snapshot_ids,source_metric_ids,"
+            "CASE WHEN source_snapshot_ids IS NULL OR source_metric_ids IS NULL "
+            "THEN detail END AS payload"
+        )
+        size = 128
+    # Advance by the last input key even when every ID was already seen.
     lower, params = sql.SQL("true"), ()
     while True:
         last = connection.execute(
             sql.SQL(
                 "WITH page AS MATERIALIZED ("
-                "SELECT {columns},{column} AS payload FROM {table} "
+                "SELECT {columns},{fields} FROM {table} "
                 "WHERE {lower} ORDER BY {columns} LIMIT {size}), "
                 "saved AS ({insert}) SELECT {columns} FROM page "
                 "ORDER BY {descending} LIMIT 1"
             ).format(
                 columns=columns,
-                column=sql.Identifier(column),
+                fields=fields,
                 table=sql.Identifier("pongdang_data", table),
                 lower=lower,
                 size=sql.Literal(size),

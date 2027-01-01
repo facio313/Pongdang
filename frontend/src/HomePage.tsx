@@ -3,6 +3,7 @@ import { FirstSwimPreview } from "./FirstSwimGuide";
 import { t } from "./i18n.ts";
 import type { ReactNode } from "react";
 import { DataOrigin } from "./DataOrigin";
+import { isArchiveMode } from "./archiveRuntime.ts";
 import {
   AiSuggestion,
   ComponentBars,
@@ -740,7 +741,7 @@ function LivecamModule() {
   );
 }
 
-function HomeScreen() {
+function HomeScreen({ footerNote }: { footerNote: string | null }) {
   // 홈은 여섯 활동을 모두 보고 오늘 가장 좋은 하나를 고릅니다. 다른 화면은
   // 예전처럼 수영 한 번만 조회합니다(useProductData 의 mode 주석 참고).
   const { now, place, places, conditions, baseline, best, recommendation, displayName, selectionMessage, placeSettled, placeRequired } =
@@ -756,7 +757,7 @@ function HomeScreen() {
     <article className="home-page">
       <AppShell
         tab="home"
-        showFooterNote={false}
+        footerNote={footerNote}
         hero={
           <Hero
             placeName={displayName}
@@ -806,11 +807,14 @@ export function HomePage() {
   // 넓힌 것이 아니라 문법이 달라서(카드 스택 ↔ 괘선 LabelRow) 마크업을
   // 공유하지 않습니다. 한 컴포넌트 안에서 isDesktop 삼항으로 나누지 않습니다.
   const isDesktop = useIsDesktop();
+  const footerNote = isArchiveMode()
+    ? null
+    : "서버 사양을 고려해 자동 수집 간격을 12시간으로 늘렸습니다.";
   // 이 화면은 실제 수집 데이터만 읽습니다. 상단 「데이터 구분」이 더미로
   // 선택돼 있어도 `/api/data` 로 고정합니다(`/api/demo` 는 은퇴해 404).
   return (
     <DataOrigin.Provider value="data">
-      {isDesktop ? <HomeDesktop /> : <HomeScreen />}
+      {isDesktop ? <HomeDesktop footerNote={footerNote} /> : <HomeScreen footerNote={footerNote} />}
     </DataOrigin.Provider>
   );
 }

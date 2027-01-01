@@ -217,6 +217,8 @@ for (const width of [390, 1440]) {
     await page.goto("#home");
     const hero = page.locator(byWidth(width, ".hm-hero-score-num", ".hd-hero-score-num"));
     await expect(hero).toHaveText("75");
+    const footer = page.locator(byWidth(width, ".pd-foot", ".pd-dk-foot"));
+    await expect(footer).toContainText("서버 사양을 고려해 자동 수집 간격을 12시간으로 늘렸습니다.");
     await expect(page.locator(".pd-header .pd-data-refresh, .pd-dk-nav .pd-data-refresh")).toHaveCount(0);
     await page.getByRole("button", { name: "사이드 메뉴 열기", exact: true }).click();
     const refresh = page.getByRole("button", { name: "데이터 새로고침", exact: true });
@@ -225,7 +227,8 @@ for (const width of [390, 1440]) {
     expect(box!.x).toBeGreaterThanOrEqual(0);
     expect(box!.x + box!.width).toBeLessThanOrEqual(width);
     await refresh.click();
-    await expect(page.locator("#pd-menu-refresh-status")).toContainText("자료 확인 완료");
+    await expect(page.locator("#pd-menu-refresh-status")).toHaveText("자료를 확인했습니다.");
+    expect(collecting).toBe(true);
     await page.getByRole("button", { name: "닫기", exact: true }).click();
     await expect(hero).toHaveText("75");
     await expect(page.locator(".home-condition-time")).toContainText("12:00");

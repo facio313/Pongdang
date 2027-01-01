@@ -13,7 +13,7 @@ from test_condition_score_integration import source, station
 
 from app.ingestion.storage import store_batch
 from app.main import create_app
-from app.schema import connect, initialize
+from app.schema import VERSION, connect, initialize
 from app.water_index import condition_storage
 from app.water_index.condition_producer import produce_conditions
 
@@ -110,25 +110,38 @@ def test_migration_wait_keeps_readers_available_and_preserves_score(
     with connect(database) as c:
         assert c.execute(
             "SELECT version FROM pongdang_data.schema_version"
-        ).fetchone() == (20,)
+        ).fetchone() == (VERSION,)
+        assert c.execute(
+            "SELECT source_snapshot_ids,source_metric_ids "
+            "FROM pongdang_data.condition_result WHERE spot_id=%s LIMIT 1",
+            [params["spot_id"]],
+        ).fetchone() == (None, None)
 
 
-def test_migration_lock_deadline_releases_partial_locks(database, monkeypatch):
+@pytest.mark.parametrize("results_only", [False, True])
+def test_migration_lock_deadline_releases_partial_locks(
+    database, monkeypatch, results_only
+):
     clock = iter((100.0, 699.9, 700.0))
     sleeps = []
     monkeypatch.setattr(condition_storage, "monotonic", lambda: next(clock))
     monkeypatch.setattr(condition_storage, "sleep", sleeps.append)
     with connect(database) as publisher, connect(database) as migration:
+        busy_table = "condition_result" if results_only else "condition_snapshot"
         publisher.execute(
-            "LOCK TABLE pongdang_data.condition_snapshot IN ROW EXCLUSIVE MODE"
+            sql.SQL("LOCK TABLE {} IN ROW EXCLUSIVE MODE").format(
+                sql.Identifier("pongdang_data", busy_table)
+            )
         )
         with pytest.raises(errors.LockNotAvailable):
-            condition_storage._lock_result_migration(migration)
+            condition_storage._lock_result_migration(
+                migration, results_only=results_only
+            )
         assert sleeps == [0.5]
         assert migration.execute("SELECT 1").fetchone() == (1,)
         with connect(database) as reader:
             reader.execute("SET LOCAL statement_timeout = 250")
-            for table in TABLES:
+            for table in (*TABLES, "condition_result"):
                 reader.execute(
                     sql.SQL("SELECT count(*) FROM {}").format(
                         sql.Identifier("pongdang_data", table)

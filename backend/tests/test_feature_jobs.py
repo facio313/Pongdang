@@ -8,7 +8,7 @@ from test_condition_score_integration import database as database
 
 import app.feature_jobs as feature_jobs_module
 from app.config import Settings
-from app.ingestion.jobs import FORECAST_JOBS, Job, scheduled_interval
+from app.ingestion.jobs import FORECAST_JOBS, Job, failure_backoff, scheduled_interval
 from app.ingestion.worker import registered_jobs, run_due
 from app.refresh.service import DYNAMIC_JOBS, PROJECTION_JOBS
 from app.schema import connect, initialize
@@ -23,12 +23,18 @@ def test_forecast_schedule_and_publication_precede_static_collection():
             assert names.index(job.name) < publication
         elif job.external_collection:
             assert names.index(job.name) > publication
+        if job.external_collection:
+            assert job.interval_seconds == scheduled_interval(job) >= 43200
         if job.name in FORECAST_JOBS:
-            assert scheduled_interval(job) == 1800
+            assert scheduled_interval(job) == 43200
+            assert failure_backoff(job, 1) == 3600
     assert FORECAST_JOBS <= set(names)
     by_name = {job.name: job for job in jobs}
-    assert scheduled_interval(by_name["kma_nowcast"]) == 600
-    assert scheduled_interval(by_name["kma_buoy"]) == 600
+    assert scheduled_interval(by_name["kma_nowcast"]) == 43200
+    assert failure_backoff(by_name["kma_nowcast"], 1) == 1200
+    assert scheduled_interval(by_name["kma_buoy"]) == 43200
+    assert scheduled_interval(by_name["livecam_checks"]) == 43200
+    assert scheduled_interval(by_name["condition_notifications"]) == 60
     assert scheduled_interval(by_name["koem_water_quality"]) == 86400
 
 
@@ -153,7 +159,7 @@ def test_evidence_retention_waits_for_reference_cleanup(monkeypatch):
         job for job in registered_jobs(Settings()) if job.name == "evidence_retention"
     )
     assert job.process() == dict(
-        received=5, inserted=0, state="succeeded", error="", next_run_seconds=3600
+        received=5, inserted=0, state="succeeded", error="", next_run_seconds=43200
     )
     assert calls == [{"batch_size": 10000, "max_batches": 20, "max_seconds": 20}]
 

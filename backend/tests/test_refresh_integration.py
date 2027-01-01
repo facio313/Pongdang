@@ -9,7 +9,7 @@ from pydantic import SecretStr
 
 from app.config import Settings
 from app.ingestion.http import ProviderError
-from app.ingestion.jobs import Job
+from app.ingestion.jobs import Job, external_job
 from app.ingestion.models import Reading, SourceBatch, Station, Value
 from app.ingestion.worker import run_due, synchronize_jobs
 from app.refresh.api import create_router
@@ -168,6 +168,29 @@ def test_manual_refresh_bypasses_normal_interval_but_preserves_failure_backoff(d
         )
 
 
+def test_provider_backoff_can_expire_before_the_automatic_interval(db):
+    def fail():
+        raise ProviderError("HTTP_429")
+
+    failed = external_job(Job("kma_nowcast", 600, fail))
+    assert run_due(db, [failed])[0]["state"] == "failed"
+    with connect(db) as c:
+        c.execute(
+            "UPDATE pongdang_data.collection_job SET "
+            "started_at=now()-interval '22 minutes',"
+            "finished_at=now()-interval '21 minutes',"
+            "next_run_at=now()+interval '11 hours 39 minutes' "
+            "WHERE task_name='kma_nowcast'"
+        )
+    source = external_job(Job("kma_nowcast", 600, lambda: batch()))
+    assert run_due(db, [source]) == []
+    request = enqueue_refresh(db)
+    run_pending_refresh(db, [source, projection([])])
+    assert read_refresh(db, request["request_id"])["status"] == "succeeded"
+    assert run_due(db, [source]) == []
+    assert run_due(db, [source], force=True)[0]["state"] == "succeeded"
+
+
 def test_pending_locked_job_resumes_without_repeating_completed_sources(db):
     calls = []
 
@@ -255,18 +278,36 @@ def test_external_continuations_and_existing_fast_schedules_obey_minimum(db):
         assert c.execute(
             "SELECT extract(epoch FROM next_run_at-finished_at) FROM "
             "pongdang_data.collection_job WHERE task_name='external_catalog'"
-        ).fetchone() == (600,)
+        ).fetchone() == (43200,)
+        c.execute(
+            "UPDATE pongdang_data.collection_job SET "
+            "next_run_at=finished_at+interval '10 minutes' "
+            "WHERE task_name='external_catalog'"
+        )
         c.execute(
             "UPDATE pongdang_data.collection_job SET interval_seconds=300,"
             "finished_at=now(),next_run_at=now()+interval '300 seconds' "
             "WHERE task_name='kma_nowcast'"
         )
-    synchronize_jobs(db, [fast])
+    synchronize_jobs(db, [fast, job])
     with connect(db) as c:
         assert c.execute(
             "SELECT interval_seconds,extract(epoch FROM next_run_at-finished_at) "
+            "FROM pongdang_data.collection_job WHERE task_name='external_catalog'"
+        ).fetchone() == (86400, 43200)
+        assert c.execute(
+            "SELECT interval_seconds,extract(epoch FROM next_run_at-finished_at) "
             "FROM pongdang_data.collection_job WHERE task_name='kma_nowcast'"
-        ).fetchone() == (600, 600)
+        ).fetchone() == (43200, 43200)
+        # Ordinary polls should not even take a row lock on stable schedules.
+        versions = (
+            "SELECT task_name,xmin,xmax FROM pongdang_data.collection_job "
+            "ORDER BY task_name"
+        )
+        before = c.execute(versions).fetchall()
+    synchronize_jobs(db, [fast, job])
+    with connect(db) as c:
+        assert c.execute(versions).fetchall() == before
 
 
 def test_forecast_interval_shortening_preserves_failure_backoff(db):
@@ -274,8 +315,8 @@ def test_forecast_interval_shortening_preserves_failure_backoff(db):
     run_due(db, [forecast])
     with connect(db) as c:
         c.execute(
-            "UPDATE pongdang_data.collection_job SET interval_seconds=3600,"
-            "next_run_at=finished_at+interval '1 hour' "
+            "UPDATE pongdang_data.collection_job SET interval_seconds=86400,"
+            "next_run_at=finished_at+interval '24 hours' "
             "WHERE task_name='kma_short_forecast'"
         )
     synchronize_jobs(db, [forecast])
@@ -283,10 +324,13 @@ def test_forecast_interval_shortening_preserves_failure_backoff(db):
         assert c.execute(
             "SELECT interval_seconds,extract(epoch FROM next_run_at-finished_at) "
             "FROM pongdang_data.collection_job WHERE task_name='kma_short_forecast'"
-        ).fetchone() == (1800, 1800)
+        ).fetchone() == (43200, 43200)
         c.execute(
-            "UPDATE pongdang_data.collection_job SET interval_seconds=3600,"
-            "consecutive_failures=1,next_run_at=finished_at+interval '2 hours' "
+            "UPDATE pongdang_data.collection_job SET interval_seconds=86400,"
+            "state='failed',consecutive_failures=1,"
+            "started_at=now()-interval '121 minutes',"
+            "finished_at=now()-interval '2 hours',"
+            "next_run_at=now()+interval '22 hours' "
             "WHERE task_name='kma_short_forecast'"
         )
     synchronize_jobs(db, [forecast])
@@ -294,8 +338,36 @@ def test_forecast_interval_shortening_preserves_failure_backoff(db):
         assert c.execute(
             "SELECT interval_seconds,extract(epoch FROM next_run_at-finished_at) "
             "FROM pongdang_data.collection_job WHERE task_name='kma_short_forecast'"
-        ).fetchone() == (1800, 7200)
+        ).fetchone() == (43200, 86400)
     assert run_due(db, [forecast]) == []
+    request = enqueue_refresh(db)
+    run_pending_refresh(db, [forecast, projection([])])
+    result = read_refresh(db, request["request_id"])
+    assert result["failed_jobs"] == ["kma_short_forecast"]
+
+
+def test_new_automatic_batch_publishes_despite_recent_idle_score_check(db):
+    calls = []
+    score = projection(calls)
+    run_due(db, [score])
+    source = external_job(Job("kma_nowcast", 600, lambda: batch()))
+    jobs = [source, score]
+    assert [o["job"] for o in run_due(db, jobs)] == [
+        "kma_nowcast",
+        "condition_projection",
+    ]
+    assert run_due(db, jobs) == []
+    with connect(db) as c:
+        c.execute(
+            "UPDATE pongdang_data.collection_job SET "
+            "finished_at=now()-interval '12 hours 1 second', "
+            "next_run_at=now()-interval '1 second' WHERE task_name='kma_nowcast'"
+        )
+    assert [o["job"] for o in run_due(db, jobs)] == [
+        "kma_nowcast",
+        "condition_projection",
+    ]
+    assert calls == ["projection"] * 3
 
 
 @pytest.mark.parametrize("source_state", ["failed", "no_data"])
