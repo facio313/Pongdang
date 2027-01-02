@@ -545,6 +545,75 @@ def test_over_hundred_targets_paginate_without_synthetic_gaps(db):
             assert len(second["rows"]) == 1
 
 
+def test_expiry_reuses_only_unchanged_forecast_pairs_and_preserves_history(
+    db, monkeypatch
+):
+    from app.water_index import producer
+    from app.water_index.retention import prune_water_index_history
+
+    now = datetime.now(UTC)
+    times = [now + timedelta(hours=h) for h in (1, 2, 3)]
+    for n, at in enumerate(times):
+        store_batch(db, batch(at=at, fetched=now, source_id=f"tide-{n}"))
+    spot, _ = ids(db)
+    # Each activity has three targets, three input/evaluation pairs and a view.
+    activities = len(producer.PROFILES)
+    assert produce_assessments(db) == 10 * activities
+    with connect(db) as c:
+        cutoff = c.execute("SELECT clock_timestamp()").fetchone()[0]
+
+    def read(client, **options):
+        query = params(spot, now, now + timedelta(hours=4))
+        response = client.get(
+            "/api/data/water-index/assessments", params={**query, **options}
+        )
+        assert response.status_code == 200, response.text
+        return [
+            {key: value for key, value in row.items() if key != "queried_at"}
+            for row in response.json()["rows"]
+        ]
+
+    with TestClient(create_app(db)) as client:
+        original = read(client)
+        assert len(original) == 3
+        # The first slot expires during publication. Only the read view changes.
+        monkeypatch.setattr(
+            producer, "publication_time", lambda _: times[0] + timedelta(minutes=1)
+        )
+        assert produce_assessments(db) == activities
+        assert read(client) == original[1:]
+        assert read(client, as_of=cutoff.isoformat()) == original
+        with connect(db) as c:
+            assert c.execute(
+                "SELECT read_valid_until FROM pongdang_data.water_index_read_manifest "
+                "ORDER BY created_at DESC LIMIT 1"
+            ).fetchone() == (times[1] + timedelta(minutes=1),)
+
+        # A correction under the same provider key needs one new pair.
+        store_batch(
+            db,
+            batch(
+                at=times[1], fetched=datetime.now(UTC), source_id="tide-1", height=45
+            ),
+        )
+        assert produce_assessments(db) == 3 * activities
+        corrected = read(client)
+        assert len(corrected) == 2
+        assert corrected[0]["assessment_id"] != original[1]["assessment_id"]
+        assert corrected[0]["input_manifest_id"] != original[1]["input_manifest_id"]
+        assert corrected[0]["inputs"][0]["numeric_value"] == 45
+        assert corrected[1] == original[2]
+        assert read(client, as_of=cutoff.isoformat()) == original
+        assert prune_water_index_history(db)["deleted"] > 0
+        assert read(client) == corrected
+        with connect(db) as c:
+            assert c.execute(
+                "SELECT (SELECT count(*) FROM pongdang_data.water_index_assessment),"
+                "(SELECT count(*) FROM pongdang_data.water_index_input_manifest),"
+                "(SELECT count(*) FROM pongdang_data.water_index_read_manifest)"
+            ).fetchone() == (2 * activities, 2 * activities, activities)
+
+
 def test_assessment_inputs_expired_during_a_pass_are_not_published(db):
     now = datetime.now(UTC)
     cutoff = now - timedelta(minutes=2)

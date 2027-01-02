@@ -34,6 +34,7 @@ from app.water_index.storage import (
     ReadManifest,
     StorageBundle,
     TargetRecord,
+    reusable_forecasts,
     store_bundle_on_connection,
 )
 
@@ -269,10 +270,10 @@ def _produce_assessments(settings, *, now=None, max_seconds=None):
                             continue
                         groups[(spot_id, activity, mode)].append((source, mapping))
         previous_runs = {
-            (spot, activity, mode): (run_id, digest)
-            for spot, activity, mode, run_id, digest in c.execute(
+            (spot, activity, mode): (run_id, digest, manifest_id)
+            for spot, activity, mode, run_id, digest, manifest_id in c.execute(
                 "SELECT DISTINCT ON (spot_id,activity,mode) "
-                "spot_id,activity,mode,run_id,digest FROM "
+                "spot_id,activity,mode,run_id,digest,read_manifest_id FROM "
                 "pongdang_data.water_index_production_run "
                 "ORDER BY spot_id,activity,mode,run_id DESC"
             ).fetchall()
@@ -280,7 +281,7 @@ def _produce_assessments(settings, *, now=None, max_seconds=None):
         # A frequently refreshed source must not starve an unfinished backfill.
         ordered_groups = sorted(
             groups,
-            key=lambda key: previous_runs.get(key, (0, ""))[0],
+            key=lambda key: previous_runs.get(key, (0, "", None))[0],
         )
         for spot_id, activity, mode in ordered_groups:
             items = groups[(spot_id, activity, mode)]
@@ -367,6 +368,15 @@ def _produce_assessments(settings, *, now=None, max_seconds=None):
                 }
             if len(supports) > 100:
                 raise ValueError("PRODUCER_SUPPORT_SCOPE_TOO_LARGE")
+            # Expiry of a single forecast changes the whole group's publication.
+            # Keep a new selection and expiry, but only append changed targets.
+            evaluations = list(zip(requests, results, strict=True))
+            reused = (
+                reusable_forecasts(c, previous[2], evaluations, now)
+                if previous and mode == "forecast"
+                else {}
+            )
+            changed = [(r, a) for r, a in evaluations if a.assessment_id not in reused]
             bundle = StorageBundle(
                 targets=[
                     TargetRecord(
@@ -379,7 +389,7 @@ def _produce_assessments(settings, *, now=None, max_seconds=None):
                         ),
                         mode,
                     )
-                    for r in requests
+                    for r, _ in changed
                 ],
                 input_manifests=[
                     InputManifest(
@@ -388,9 +398,9 @@ def _produce_assessments(settings, *, now=None, max_seconds=None):
                         evaluation_request=r.model_dump(mode="json"),
                         provenance=provenance_manifest(),
                     )
-                    for r, a in zip(requests, results, strict=True)
+                    for r, a in changed
                 ],
-                assessments=results,
+                assessments=[a for _, a in changed],
                 read_manifests=[
                     ReadManifest(
                         manifest_id=mid,
@@ -402,8 +412,8 @@ def _produce_assessments(settings, *, now=None, max_seconds=None):
                         scope_end_at=end,
                         read_valid_until=expiry,
                         selections={
-                            r.target_id: a.assessment_id
-                            for r, a in zip(requests, results, strict=True)
+                            r.target_id: reused.get(a.assessment_id, a.assessment_id)
+                            for r, a in evaluations
                         },
                         supported_windows=_merge_windows(
                             (r.target.start_at, r.target.end_at) for r in requests

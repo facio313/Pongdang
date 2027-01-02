@@ -118,15 +118,13 @@ def _identity(payload):
     )
 
 
-def _append(c, table, key_name, key, payload, columns):
-    _id(key)
-    payload = _json(payload)
+def _storage_digest(payload, columns):
     # queried_at is a response field, not an evaluation revision.
     hashed = {
         "payload": {k: v for k, v in payload.items() if k != "queried_at"},
         "columns": _json(columns),
     }
-    digest = hashlib.sha256(
+    return hashlib.sha256(
         json.dumps(
             hashed,
             sort_keys=True,
@@ -134,6 +132,12 @@ def _append(c, table, key_name, key, payload, columns):
             allow_nan=False,
         ).encode()
     ).hexdigest()
+
+
+def _append(c, table, key_name, key, payload, columns):
+    _id(key)
+    payload = _json(payload)
+    digest = _storage_digest(payload, columns)
     existing = c.execute(
         sql.SQL("SELECT digest FROM {} WHERE {}=%s").format(
             sql.Identifier("pongdang_data", table),
@@ -203,6 +207,71 @@ def _target(c, item):
     )
 
 
+def _assessment_columns(p):
+    return {
+        "target_id": p["target_id"],
+        "input_manifest_id": p["input_manifest_id"],
+        "as_of": _time(p["as_of"]),
+        "evaluated_at": _time(p["evaluated_at"]) if p["evaluated_at"] else None,
+    }
+
+
+def reusable_forecasts(c, previous_manifest_id, evaluations, now):
+    """Reuse an immutable pair only if both complete artifacts still match.
+
+    The caller already evaluated the live inputs at the new cutoff. Compare
+    those outputs and requests at the previous IDs and clocks for identity
+    only. Nothing is re-dated in storage or on the public read path.
+    """
+    from app.water_index.registry import provenance_manifest
+
+    previous = {
+        row[0]: row[1:]
+        for row in c.execute(
+            "SELECT a.target_id,a.assessment_id,a.input_manifest_id,a.as_of,"
+            "a.evaluated_at,a.digest,i.digest "
+            "FROM pongdang_data.water_index_read_manifest m "
+            "CROSS JOIN LATERAL jsonb_each_text(m.payload->'selections') s "
+            "JOIN pongdang_data.water_index_assessment a "
+            "ON a.assessment_id=s.value AND a.target_id=s.key "
+            "JOIN pongdang_data.water_index_input_manifest i "
+            "ON i.manifest_id=a.input_manifest_id "
+            "WHERE m.manifest_id=%s AND m.request_mode='forecast' "
+            "AND a.as_of<=%s AND a.evaluated_at<=%s",
+            [previous_manifest_id, now, now],
+        )
+    }
+    reused = {}
+    provenance = provenance_manifest()
+    for request, result in evaluations:
+        old = previous.get(request.target_id)
+        if not old:
+            continue
+        aid, mid, cutoff, evaluated, result_digest, input_digest = old
+        identity = dict(
+            assessment_id=aid,
+            input_manifest_id=mid,
+            as_of=cutoff,
+            evaluated_at=evaluated,
+        )
+        payload = result.model_copy(update=identity).model_dump(mode="json")
+        if _storage_digest(payload, _assessment_columns(payload)) != result_digest:
+            continue
+        inputs = {
+            "manifest_id": mid,
+            "inputs": payload["inputs"],
+            "evaluation_request": request.model_copy(update=identity).model_dump(
+                mode="json"
+            ),
+            "provenance": provenance,
+        }
+        if _storage_digest(inputs, {}) == input_digest:
+            # A target can have distinct revisions. Only this exact evaluation
+            # may point at the old pair.
+            reused[result.assessment_id] = aid
+    return reused
+
+
 def _store_assessment(c, value, now):
     from app.water_index.engine import evaluate
     from app.water_index.models import EvaluationRequest
@@ -258,12 +327,7 @@ def _store_assessment(c, value, now):
         "assessment_id",
         p["assessment_id"],
         p,
-        {
-            "target_id": p["target_id"],
-            "input_manifest_id": p["input_manifest_id"],
-            "as_of": _time(p["as_of"]),
-            "evaluated_at": _time(p["evaluated_at"]) if p["evaluated_at"] else None,
-        },
+        _assessment_columns(p),
     )
 
 
@@ -314,7 +378,7 @@ def _store_read_manifest(c, manifest, now):
             raise ValueError("Invalid coverage window")
     for target_id, assessment_id in manifest.selections.items():
         target = c.execute(
-            "SELECT spot_id,activity,profile_id,request_mode,payload FROM "
+            "SELECT spot_id,activity,profile_id,request_mode FROM "
             "pongdang_data.water_index_target WHERE target_id=%s",
             [target_id],
         ).fetchone()
@@ -327,14 +391,15 @@ def _store_read_manifest(c, manifest, now):
             raise ValueError("Read selection does not match the target scope")
         if assessment_id is not None:
             a = c.execute(
-                "SELECT target_id,payload FROM pongdang_data.water_index_assessment "
+                "SELECT target_id,payload->>'valid_until' "
+                "FROM pongdang_data.water_index_assessment "
                 "WHERE assessment_id=%s",
                 [assessment_id],
             ).fetchone()
             if not a or a[0] != target_id:
                 raise ValueError("Read selection references another target")
             # No caller can lengthen the lifetime of a computed result.
-            until = a[1].get("valid_until")
+            until = a[1]
             if until and _time(manifest.read_valid_until) > _time(until):
                 raise ValueError("Read view outlives its selected assessment")
     for support in manifest.support_rows:

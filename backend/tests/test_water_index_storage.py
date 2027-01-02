@@ -26,6 +26,7 @@ from app.water_index.storage import (
     StorageReadError,
     TargetRecord,
     read_projection,
+    reusable_forecasts,
     store_bundle,
 )
 
@@ -171,7 +172,7 @@ def test_database_rejects_history_mutation(db):
             c.execute("DELETE FROM pongdang_data.water_index_target")
 
 
-def test_read_cutoff_uses_storage_availability_not_old_evaluation_time(db):
+def _stored_forecast(db):
     target = diagnostic()
     now = datetime.now(UTC)
     request = EvaluationRequest(
@@ -201,6 +202,11 @@ def test_read_cutoff_uses_storage_availability_not_old_evaluation_time(db):
         read_manifests=[view(target, selections={target.target_id: "assessment-1"})],
     )
     store_bundle(db, bundle)
+    return target, request, assessed, before_storage
+
+
+def test_read_cutoff_uses_storage_availability_not_old_evaluation_time(db):
+    target, _, assessed, before_storage = _stored_forecast(db)
     with pytest.raises(StorageReadError) as error:
         read(db, target, as_of=before_storage, historical=True)
     assert error.value.code == "history_not_reproducible"
@@ -211,6 +217,32 @@ def test_read_cutoff_uses_storage_availability_not_old_evaluation_time(db):
         == assessed.model_dump(mode="json")["evaluated_at"]
     )
     assert result["rows"][0]["score"] is None
+
+
+def test_reuse_requires_both_immutable_records_and_a_known_cutoff(db):
+    target, request, _, _ = _stored_forecast(db)
+    now = datetime.now(UTC)
+    current = request.model_copy(
+        update=dict(
+            assessment_id="new",
+            input_manifest_id="new-input",
+            as_of=now,
+            evaluated_at=now,
+        )
+    )
+    result = evaluate(current)
+    with connect(db) as c:
+        # Only the evaluation clock and issued IDs changed.
+        assert reusable_forecasts(c, "view-1", [(current, result)], now) == {
+            "new": "assessment-1"
+        }
+        # An evaluation with a later clock must not enter an earlier view.
+        assert not reusable_forecasts(c, "view-1", [(current, result)], request.as_of)
+        # Hold one side constant so that each equality guard is exercised alone.
+        revised = current.model_copy(update={"forecast_coverage": (target.target,)})
+        assert not reusable_forecasts(c, "view-1", [(revised, result)], now)
+        changed = result.model_copy(update={"reason_codes": ()})
+        assert not reusable_forecasts(c, "view-1", [(current, changed)], now)
 
 
 def test_missing_target_stays_identifiable_without_evaluation_or_get_write(db):
